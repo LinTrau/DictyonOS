@@ -18,15 +18,15 @@
   inputs = {
     # The Asterinas framekernel, pinned to the revision this glue layer was
     # developed and verified against.
-    asterinas.url = "github:asterinas/asterinas/3ed4fc4374065dbee49a6c93f96703d1a3e9aad2";
+    asterinas.url = "github:asterinas/asterinas/2912c53908ad0e910fa7659f3b4ba1cc6b1a2d0e";
 
     # sixos and infuse.nix are plain source trees: neither ships a flake.nix.
     sixos = {
-      url = "git+https://codeberg.org/amjoseph/sixos?rev=d6d69bda0cdb4ffb634d9e90c7c09d4f8fc6c163";
+      url = "git+https://codeberg.org/amjoseph/sixos?rev=26c564b4b4c1957259b065636e71f4ef87da0295";
       flake = false;
     };
     infuse = {
-      url = "git+https://codeberg.org/amjoseph/infuse.nix?rev=364ea18b5611b5fd6a6acd7151411b430a70e194";
+      url = "git+https://codeberg.org/amjoseph/infuse.nix?rev=fb79a7663a229c41400256359882261fc23f001a";
       flake = false;
     };
 

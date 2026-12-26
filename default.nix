@@ -505,6 +505,14 @@ let
   sixos = import sixos-src {
     nixpkgs-path = nixpkgs-src;
     inherit infuse;
+    # sixos' default fetches yants from code.tvl.fyi, which now answers the
+    # fetch with a Cloudflare 403.  The same file is on the tvl-fyi/depot
+    # GitHub mirror; pin it to a commit and keep the exact content hash the
+    # upstream default expects.
+    yants = import (builtins.fetchurl {
+      url = "https://raw.githubusercontent.com/tvl-fyi/depot/aa122cbae78ce97d60c0c98ba14df753d97e40b1/nix/yants/default.nix";
+      sha256 = "026j3a02gnynv2r95sm9cx0avwhpgcamryyw9rijkmc278lxix8j";
+    });
     # The upstream yants types lag behind the host attribute set (they still
     # describe boot.rootfs as a string); the runtime shape is checked by sixos
     # itself, so skip the stale static check.

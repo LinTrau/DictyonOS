@@ -27,7 +27,7 @@
   pkgs,
   asterinas,
   rustToolchain,
-  vendorHash ? "sha256-13M2v4fuD2JsSlu1Qvvd2CK90k4fHCq0u4xovX+JT28=",
+  vendorHash ? "sha256-EPPUklTJISmtJAmNfD5dkOSTTVcK8xc1eTxx8B//Ook=",
 }:
 
 let

@@ -7,33 +7,33 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1793012096,
-        "narHash": "sha256-65l26Xm+03WETsa66Zz0Oe4l/t0d5qbs1fn0WxcI7nM=",
+        "lastModified": 1798192626,
+        "narHash": "sha256-9bR8NF+nzQc6T4Xv6nscyCqBly+S+jP48l1c774qNqo=",
         "owner": "asterinas",
         "repo": "asterinas",
-        "rev": "3ed4fc4374065dbee49a6c93f96703d1a3e9aad2",
+        "rev": "2912c53908ad0e910fa7659f3b4ba1cc6b1a2d0e",
         "type": "github"
       },
       "original": {
         "owner": "asterinas",
         "repo": "asterinas",
-        "rev": "3ed4fc4374065dbee49a6c93f96703d1a3e9aad2",
+        "rev": "2912c53908ad0e910fa7659f3b4ba1cc6b1a2d0e",
         "type": "github"
       }
     },
     "infuse": {
       "flake": false,
       "locked": {
-        "lastModified": 1782538150,
-        "narHash": "sha256-PFRrjDC62Mk7cgyst4l/riW0C7o39srZt/+rYq9Iovs=",
+        "lastModified": 1792963579,
+        "narHash": "sha256-xc3fDMajMbQUHj3Jm26SB8UhjEYx2bpHNu2DsGw5Lj8=",
         "ref": "refs/heads/trunk",
-        "rev": "364ea18b5611b5fd6a6acd7151411b430a70e194",
-        "revCount": 57,
+        "rev": "fb79a7663a229c41400256359882261fc23f001a",
+        "revCount": 59,
         "type": "git",
         "url": "https://codeberg.org/amjoseph/infuse.nix"
       },
       "original": {
-        "rev": "364ea18b5611b5fd6a6acd7151411b430a70e194",
+        "rev": "fb79a7663a229c41400256359882261fc23f001a",
         "type": "git",
         "url": "https://codeberg.org/amjoseph/infuse.nix"
       }
@@ -49,8 +49,8 @@
       },
       "original": {
         "owner": "NixOS",
+        "ref": "nixos-26.05",
         "repo": "nixpkgs",
-        "rev": "fd1462031fdee08f65fd0b4c6b64e22239a77870",
         "type": "github"
       }
     },
@@ -121,11 +121,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1784870759,
-        "narHash": "sha256-ZaS89rj5u6pygXKDRfCzPMGm7isJxLsSeIAR5EaSyu8=",
+        "lastModified": 1794820811,
+        "narHash": "sha256-z43rmhOmnCG4gN2EcSm4tzHUSRg7DG5SaGscYreafzg=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "471286a5fadc690e2408ad854eb32325f5e74da7",
+        "rev": "2ff7d39b901d79ee26d26f9fa32f90511eecaa0e",
         "type": "github"
       },
       "original": {
@@ -137,16 +137,16 @@
     "sixos": {
       "flake": false,
       "locked": {
-        "lastModified": 1791564411,
-        "narHash": "sha256-cGTdMPVU1jl1Fmd4VEv+ZJYOPREIVTNN65Y5AFnNNIg=",
+        "lastModified": 1793226474,
+        "narHash": "sha256-jgibG7a/WarsgeoVTrzIx3UljnQfcQmOW0whqJqbFqI=",
         "ref": "refs/heads/master",
-        "rev": "d6d69bda0cdb4ffb634d9e90c7c09d4f8fc6c163",
-        "revCount": 657,
+        "rev": "26c564b4b4c1957259b065636e71f4ef87da0295",
+        "revCount": 671,
         "type": "git",
         "url": "https://codeberg.org/amjoseph/sixos"
       },
       "original": {
-        "rev": "d6d69bda0cdb4ffb634d9e90c7c09d4f8fc6c163",
+        "rev": "26c564b4b4c1957259b065636e71f4ef87da0295",
         "type": "git",
         "url": "https://codeberg.org/amjoseph/sixos"
       }
