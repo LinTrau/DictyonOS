@@ -62,8 +62,8 @@ jobs:
       - name: Evaluate every flake output
         run: nix flake check --all-systems --no-build
 
-      - name: Build the kernel, the initramfs, the rootfs and the configuration
-        run: nix build .#kernel .#initramfs .#rootfs .#system
+      - name: Build the kernel, the initramfs, the rootfs, the configuration and the bootable image
+        run: nix build .#kernel .#initramfs .#rootfs .#system .#bootImage
 
       # The kernel goes first and on its own: it is one self-contained path, so if
       # the cache or the token is wrong the job says so in seconds instead of
@@ -134,6 +134,30 @@ jobs:
           AUTO=1 ROLLBACK=1 MEM=6G TIMEOUT=900 STEP_WAIT=300 HALT_WAIT=900 \
             SERIAL_LOG=serial-rollback.log SERIAL_LOG_HOST=serial-rollback.host.log nix run
 
+      # The same two-boot acceptance from the self-bootable disk image: QEMU
+      # gets no -kernel/-initrd/-append; SeaBIOS boots the image, Limine reads
+      # limine.conf and loads the multiboot2 kernel copy, and stage1-init mounts
+      # partition 2 of the same image as root=/dev/vda2. A separate working
+      # directory keeps its state disk and transcripts apart from the direct-boot
+      # run above.
+      - name: Boot the self-bootable image (Limine + multiboot2, no host -kernel)
+        run: |
+          mkdir -p image-acceptance
+          cd image-acceptance
+          AUTO=1 EPHEMERAL=1 MEM=6G TIMEOUT=900 STEP_WAIT=300 HALT_WAIT=900 AUTO_WAIT=60 \
+            SERIAL_LOG=serial.log SERIAL_LOG_BOOT2=serial-boot2.log SERIAL_LOG_HOST=serial.host.log \
+            nix run ..#boot-image
+
+      # Same state disk, same image, one more boot: ROLLBACK=1 in image mode makes
+      # the launcher pick Limine's "dictyonos (prevboot, rollback)" entry (entry 2)
+      # so stage1-init sees dictyonos.rollback=1 and starts prevboot.
+      - name: Roll back to the previous generation from the image (Limine prevboot entry)
+        run: |
+          cd image-acceptance
+          AUTO=1 ROLLBACK=1 MEM=6G TIMEOUT=900 STEP_WAIT=300 HALT_WAIT=900 AUTO_WAIT=60 \
+            SERIAL_LOG=serial-rollback.log SERIAL_LOG_HOST=serial-rollback.host.log \
+            nix run ..#boot-image
+
       - name: Upload the transcripts
         if: always()
         uses: actions/upload-artifact@v4
@@ -145,5 +169,11 @@ jobs:
             serial.host.log
             serial-rollback.log
             serial-rollback.host.log
+            image-acceptance/serial.log
+            image-acceptance/serial-boot2.log
+            image-acceptance/serial.host.log
+            image-acceptance/serial-rollback.log
+            image-acceptance/serial-rollback.host.log
+            image-acceptance/.dictyonos-vm/id_ed25519.pub
             .dictyonos-vm/id_ed25519.pub
           if-no-files-found: warn

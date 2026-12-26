@@ -2,14 +2,25 @@
 #
 # dictyonos/scripts/run-vm.sh -- boot dictyonos under QEMU.
 #
-# Direct kernel boot: the Asterinas ELF goes straight to QEMU with -kernel, the
-# stage-1 initramfs with -initrd, and the sixos closure as an ext2 -drive.
-# Neither GRUB nor sixos ownerboot/kexec is involved.
+# Two boot paths are supported:
+#
+#   Direct kernel boot (the default): the Asterinas ELF goes straight to QEMU
+#   with -kernel, the stage-1 initramfs with -initrd, and the sixos closure as
+#   an ext2 -drive. Neither GRUB nor sixos ownerboot/kexec is involved.
+#
+#   Image boot (DICTYONOS_BOOT_IMAGE=... or IMAGE=..., or nix run
+#   .#boot-image): QEMU gets no -kernel/-initrd/-append. SeaBIOS boots the raw
+#   disk image, Limine reads its own config and loads the multiboot2 kernel copy
+#   and initramfs, and stage1-init mounts partition 2 of the same image as the
+#   read-only root (root=/dev/vda2).
 #
 # Two disks are attached:
 #
-#   /dev/vda  the system image, read-only. It is a content-addressed artifact
-#             shared through the Nix store, so it must never be written to.
+#   /dev/vda  the system image, read-only. In direct mode it is the whole ext2
+#             rootfs; in image mode it is the raw disk image (partition 1 is
+#             the FAT boot partition, partition 2 the ext2 rootfs). It is a
+#             content-addressed artifact shared through the Nix store (or a
+#             release image), so it must never be written to.
 #   /dev/vdb  a small writable state disk, created on first run and reused
 #             afterwards. stage1 grafts it over /var. EPHEMERAL=1 throws it
 #             away and starts from a blank one.
@@ -21,6 +32,7 @@
 #   EPHEMERAL=1 ./scripts/run-vm.sh     start with a blank state disk
 #   NET=0 ./scripts/run-vm.sh           boot without a NIC (and without ssh)
 #   TIMEOUT=300 ./scripts/run-vm.sh     give up after N seconds
+#   DICTYONOS_BOOT_IMAGE=img ./scripts/run-vm.sh   boot the disk image instead
 #
 # AUTO=1 boots the machine twice against the same state disk: the first boot runs
 # the acceptance checks and writes state, the second proves that the state (and
@@ -29,6 +41,14 @@
 # Environment (all optional):
 #   DICTYONOS_KERNEL_ELF / DICTYONOS_INITRAMFS / DICTYONOS_ROOTFS / DICTYONOS_CONFIG
 #       override the artifacts (nix run sets these for you)
+#   DICTYONOS_BOOT_IMAGE (alias IMAGE)
+#       boot this self-bootable disk image instead of using direct kernel boot.
+#       The kernel, initramfs, command line and rootfs then come from the image
+#       (limine.conf); KERNEL_ELF/INITRAMFS/ROOTFS/CONFIG/CMDLINE are ignored.
+#       The SSH public key cannot be passed on an embedded command line, so in
+#       image mode it is seeded into /root/.ssh/authorized_keys on the state
+#       disk instead, and ROLLBACK=1 selects the prevboot entry in the Limine
+#       menu (in AUTO mode the launcher sends the arrow/enter keystrokes).
 #   DICTYONOS_STATE / DICTYONOS_WORKDIR   where the state disk lives
 #   SSH_KEY / SSH_PORT / SSH_WAIT          ssh keypair, forwarded port, timeout
 #   SERIAL_LOG / SERIAL_LOG_BOOT2 / SERIAL_LOG_HOST
@@ -50,18 +70,28 @@ KERNEL_ELF="${DICTYONOS_KERNEL_ELF:-}"
 ROOTFS="${DICTYONOS_ROOTFS:-}"
 CONFIG="${DICTYONOS_CONFIG:-}"
 INITRAMFS="${DICTYONOS_INITRAMFS:-}"
+BOOT_IMAGE="${DICTYONOS_BOOT_IMAGE:-${IMAGE:-}}"
 
-# Called through nix run, the launcher exports all four of these. Called from a
-# checkout, this asks the flake for whatever is missing (a no-op once built).
-# A prebuilt bundle exports the three artifacts and CMDLINE instead of CONFIG:
-# it has no sixos configuration closure to read boot/kernel-params from, and it
-# must not need Nix at all. So resolve each artifact on its own.
-if [ -z "${CMDLINE:-}" ] && [ -z "$CONFIG" ]; then
-  CONFIG="$(nix build --no-link --print-out-paths "$ROOT#system")"
+if [ -n "$BOOT_IMAGE" ]; then
+  # Image mode needs no separate artifacts.
+  if [ ! -e "$BOOT_IMAGE" ]; then
+    echo "error: missing boot image $BOOT_IMAGE" >&2
+    echo "       build it first: nix build .#bootImage" >&2
+    exit 1
+  fi
+else
+  # Called through nix run, the launcher exports all four of these. Called from
+  # a checkout, this asks the flake for whatever is missing (a no-op once built).
+  # A prebuilt bundle exports the three artifacts and CMDLINE instead of CONFIG:
+  # it has no sixos configuration closure to read boot/kernel-params from, and it
+  # must not need Nix at all. So resolve each artifact on its own.
+  if [ -z "${CMDLINE:-}" ] && [ -z "$CONFIG" ]; then
+    CONFIG="$(nix build --no-link --print-out-paths "$ROOT#system")"
+  fi
+  [ -n "$KERNEL_ELF" ] || KERNEL_ELF="$(nix build --no-link --print-out-paths "$ROOT#kernel")/asterinas-osdk-bin.elf"
+  [ -n "$ROOTFS" ] || ROOTFS="$(nix build --no-link --print-out-paths "$ROOT#rootfs")"
+  [ -n "$INITRAMFS" ] || INITRAMFS="$(nix build --no-link --print-out-paths "$ROOT#initramfs")/initrd"
 fi
-[ -n "$KERNEL_ELF" ] || KERNEL_ELF="$(nix build --no-link --print-out-paths "$ROOT#kernel")/asterinas-osdk-bin.elf"
-[ -n "$ROOTFS" ] || ROOTFS="$(nix build --no-link --print-out-paths "$ROOT#rootfs")"
-[ -n "$INITRAMFS" ] || INITRAMFS="$(nix build --no-link --print-out-paths "$ROOT#initramfs")/initrd"
 
 MEM="${MEM:-8G}"
 SMP="${SMP:-1}"
@@ -75,13 +105,21 @@ HOST_LOG="${SERIAL_LOG_HOST:-${LOG%.log}.host.log}"
 WORKDIR="${DICTYONOS_WORKDIR:-$PWD/.dictyonos-vm}"
 STATE="${DICTYONOS_STATE:-$WORKDIR/state.ext2}"
 
-for f in "$KERNEL_ELF" "$ROOTFS" "$INITRAMFS"; do
-  if [ ! -e "$f" ]; then
-    echo "error: missing $f" >&2
-    echo "       build the artifacts first: nix build .#rootfs" >&2
-    exit 1
-  fi
-done
+if [ -z "${AUTO_WAIT:-}" ]; then
+  # The image boot waits for Limine's timeout (5 s) before the kernel starts,
+  # so leave a little more room than the direct-boot default before typing.
+  if [ -n "$BOOT_IMAGE" ]; then AUTO_WAIT=45; else AUTO_WAIT=30; fi
+fi
+
+if [ -z "$BOOT_IMAGE" ]; then
+  for f in "$KERNEL_ELF" "$ROOTFS" "$INITRAMFS"; do
+    if [ ! -e "$f" ]; then
+      echo "error: missing $f" >&2
+      echo "       build the artifacts first: nix build .#rootfs" >&2
+      exit 1
+    fi
+  done
+fi
 
 # ---------------------------------------------------------------- state disk
 mkdir -p "$WORKDIR"
@@ -96,14 +134,30 @@ fi
 # A throwaway keypair is generated on the host and the public half is handed to
 # the guest on the kernel command line. The blob carries no whitespace, which is
 # what makes it survive the kernel splitting /proc/cmdline on spaces.
+#
+# Image mode has no host-supplied command line, so the key is written into the
+# state disk instead. stage1 mounts that disk at /var and the rootfs makes /root
+# a symlink to /var/root, so /root/.ssh/authorized_keys on the state disk is
+# exactly the file dropbear reads. dropbear only rewrites that file when
+# dictyonos.ssh_key= is on the command line, which never happens in image mode.
 EXTRA_CMDLINE=""
 if [ "$NET" != "0" ]; then
   SSH_KEY="${SSH_KEY:-$WORKDIR/id_ed25519}"
   if [ ! -f "$SSH_KEY" ]; then
     ssh-keygen -q -t ed25519 -N "" -C dictyonos -f "$SSH_KEY"
   fi
-  read -r KEY_TYPE KEY_BLOB _ < "$SSH_KEY.pub"
-  EXTRA_CMDLINE="dictyonos.ssh_key_type=$KEY_TYPE dictyonos.ssh_key=$KEY_BLOB"
+  if [ -n "$BOOT_IMAGE" ]; then
+    echo "==> seeding the ssh public key into $STATE:/root/.ssh/authorized_keys"
+    debugfs -w -R "mkdir /root" "$STATE" >/dev/null 2>&1 || true
+    debugfs -w -R "mkdir /root/.ssh" "$STATE" >/dev/null 2>&1 || true
+    debugfs -w -R "rm /root/.ssh/authorized_keys" "$STATE" >/dev/null 2>&1 || true
+    debugfs -w -R "write $SSH_KEY.pub /root/.ssh/authorized_keys" "$STATE" >/dev/null
+    debugfs -w -R "sif /root/.ssh/authorized_keys mode 0100600" "$STATE" >/dev/null
+    debugfs -w -R "sif /root/.ssh mode 040700" "$STATE" >/dev/null
+  else
+    read -r KEY_TYPE KEY_BLOB _ < "$SSH_KEY.pub"
+    EXTRA_CMDLINE="dictyonos.ssh_key_type=$KEY_TYPE dictyonos.ssh_key=$KEY_BLOB"
+  fi
 fi
 
 # Fail immediately if another VM is still holding the forwarded port: QEMU
@@ -115,13 +169,23 @@ if [ "$NET" != "0" ] && (exec 3<>"/dev/tcp/127.0.0.1/$SSH_PORT") 2>/dev/null; th
   exit 1
 fi
 
-CMDLINE="${CMDLINE:-$(cat "$CONFIG/boot/kernel-params")}"
-CMDLINE="$CMDLINE $EXTRA_CMDLINE"
-# ROLLBACK=1 asks the machine to start the generation kept as prevboot instead of
-# the one that is selected now. stage1-init reads the marker off this command
-# line, so it is the same mechanism a person would use by hand.
-if [ "${ROLLBACK:-0}" = "1" ]; then
-  CMDLINE="$CMDLINE dictyonos.rollback=1"
+if [ -n "$BOOT_IMAGE" ]; then
+  if [ -n "${CMDLINE:-}" ]; then
+    echo "warning: CMDLINE is ignored in image mode; the command line is in the image's limine.conf" >&2
+  fi
+  CMDLINE="(from the image's limine.conf; root=/dev/vda2)"
+  # ROLLBACK=1 is carried by the limine.conf prevboot entry in image mode: AUTO
+  # sends the menu keystrokes (see auto_rollback), interactive users pick the
+  # "dictyonos (prevboot, rollback)" entry in the Limine menu.
+else
+  CMDLINE="${CMDLINE:-$(cat "$CONFIG/boot/kernel-params")}"
+  CMDLINE="$CMDLINE $EXTRA_CMDLINE"
+  # ROLLBACK=1 asks the machine to start the generation kept as prevboot instead of
+  # the one that is selected now. stage1-init reads the marker off this command
+  # line, so it is the same mechanism a person would use by hand.
+  if [ "${ROLLBACK:-0}" = "1" ]; then
+    CMDLINE="$CMDLINE dictyonos.rollback=1"
+  fi
 fi
 
 ACCEL=""
@@ -163,11 +227,29 @@ QEMU_ARGS=(
   # makes QEMU exit on its own with status (0x10 << 1) | 1 = 33.
   -device isa-debug-exit,iobase=0xf4,iosize=0x04
   $ACCEL
-  -kernel "$KERNEL_ELF"
-  -initrd "$INITRAMFS"
-  -append "$CMDLINE"
-  -drive if=none,format=raw,id=rootfs,file="$ROOTFS",readonly=on
-  -device virtio-blk-pci,bus=pcie.0,addr=0xc,drive=rootfs,serial=vrootfs,disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,request-merging=off,backend_defaults=off,discard=off,write-zeroes=off,event_idx=off,indirect_desc=off,queue_reset=off
+)
+
+if [ -n "$BOOT_IMAGE" ]; then
+  # No -kernel/-initrd/-append: SeaBIOS boots the image directly. The image is
+  # attached modern-only virtio-blk (the same device model as the direct-boot
+  # rootfs; QEMU 8.2 and 11's SeaBIOS both boot from it) so Asterinas sees it as
+  # /dev/vda, and stage1 mounts its second partition as root=/dev/vda2.
+  QEMU_ARGS+=(
+    -boot order=c
+    -drive if=none,format=raw,id=bootimage,file="$BOOT_IMAGE",readonly=on
+    -device virtio-blk-pci,bus=pcie.0,addr=0xc,drive=bootimage,serial=vboot,disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,request-merging=off,backend_defaults=off,discard=off,write-zeroes=off,event_idx=off,indirect_desc=off,queue_reset=off
+  )
+else
+  QEMU_ARGS+=(
+    -kernel "$KERNEL_ELF"
+    -initrd "$INITRAMFS"
+    -append "$CMDLINE"
+    -drive if=none,format=raw,id=rootfs,file="$ROOTFS",readonly=on
+    -device virtio-blk-pci,bus=pcie.0,addr=0xc,drive=rootfs,serial=vrootfs,disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,request-merging=off,backend_defaults=off,discard=off,write-zeroes=off,event_idx=off,indirect_desc=off,queue_reset=off
+  )
+fi
+
+QEMU_ARGS+=(
   -drive if=none,format=raw,id=state,file="$STATE"
   -device virtio-blk-pci,bus=pcie.0,addr=0xd,drive=state,serial=vstate,disable-legacy=on,disable-modern=off,queue-size=64,num-queues=1,request-merging=off,backend_defaults=off,discard=off,write-zeroes=off,event_idx=off,indirect_desc=off,queue_reset=off
   -device virtio-serial-pci,disable-legacy=on,disable-modern=off
@@ -176,17 +258,36 @@ QEMU_ARGS=(
   "${NET_ARGS[@]}"
 )
 
-echo "==> dictyonos"
-echo "    kernel : $KERNEL_ELF"
-echo "    initrd : $INITRAMFS"
-echo "    rootfs : $ROOTFS (read-only vda)"
-echo "    state  : $STATE (writable vdb)"
-echo "    net    : $NET"
-if [ "$NET" != "0" ]; then
-  echo "    ssh    : ssh -i $SSH_KEY -p $SSH_PORT root@127.0.0.1"
+if [ -n "$BOOT_IMAGE" ]; then
+  echo "==> dictyonos (image boot: Limine + multiboot2, no host -kernel/-initrd/-append)"
+  echo "    image  : $BOOT_IMAGE (read-only vda; FAT boot p1 + ext2 root p2)"
+  echo "    state  : $STATE (writable vdb)"
+  echo "    net    : $NET"
+  if [ "$NET" != "0" ]; then
+    echo "    ssh    : ssh -i $SSH_KEY -p $SSH_PORT root@127.0.0.1"
+  fi
+  if [ "${ROLLBACK:-0}" = "1" ]; then
+    if [ "${AUTO:-0}" = "1" ]; then
+      echo "    rollback: selects the 'dictyonos (prevboot, rollback)' Limine entry"
+    else
+      echo "    rollback: pick 'dictyonos (prevboot, rollback)' in the Limine menu within 5 s (AUTO=1 lets the launcher send the keys)"
+    fi
+  fi
+  echo "    poweroff: isa-debug-exit on port 0xf4; the guest stops the machine itself"
+  echo "    cmdline: $CMDLINE"
+else
+  echo "==> dictyonos"
+  echo "    kernel : $KERNEL_ELF"
+  echo "    initrd : $INITRAMFS"
+  echo "    rootfs : $ROOTFS (read-only vda)"
+  echo "    state  : $STATE (writable vdb)"
+  echo "    net    : $NET"
+  if [ "$NET" != "0" ]; then
+    echo "    ssh    : ssh -i $SSH_KEY -p $SSH_PORT root@127.0.0.1"
+  fi
+  echo "    poweroff: isa-debug-exit on port 0xf4; the guest stops the machine itself"
+  echo "    cmdline: $CMDLINE"
 fi
-echo "    poweroff: isa-debug-exit on port 0xf4; the guest stops the machine itself"
-echo "    cmdline: $CMDLINE"
 echo
 
 # The transcript goes through a process substitution rather than a pipeline, and
@@ -484,6 +585,23 @@ auto_boot2() {
 # check list -- the question is which configuration the initramfs picked, and
 # whether the machine still comes up on it.
 auto_rollback() {
+  if [ -n "$BOOT_IMAGE" ]; then
+    # In image mode ROLLBACK=1 is a menu choice, not a host-supplied kernel
+    # parameter: entry 1 boots nextboot and entry 2 is the same kernel with
+    # dictyonos.rollback=1. Wait for the menu to appear in the transcript, then
+    # send Down + Enter before Limine's timeout picks entry 1.
+    local deadline=$((SECONDS + 30))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+      if grep -qa "dictyonos (prevboot, rollback)" "$CURRENT_LOG" 2>/dev/null; then
+        printf '\033[B'
+        sleep 0.5
+        printf '\r'
+        break
+      fi
+      sleep 0.1
+    done
+    sleep 2
+  fi
   sleep "${AUTO_WAIT:-30}"
   echo ""
   auto "echo ==== DICTYONOS ACCEPTANCE rollback boot, dictyonos.rollback=1 ===="

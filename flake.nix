@@ -64,6 +64,11 @@
       system = "x86_64-linux";
       lib = import (nixpkgs-sixos + "/lib");
 
+      # nixpkgs 26.05 supplies the newer Lix and also Limine 12 + mtools +
+      # dosfstools + util-linux that boot-image.nix needs; 24.05's Limine is
+      # too old for the config/install procedure used here.
+      lixPkgs = import nixpkgs-lix { inherit system; };
+
       # Run the kernel build in the packageset Asterinas itself pins, with its
       # own overlay applied: that is what supplies the matching Rust nightly and
       # the prebuilt Linux vDSOs the kernel embeds.
@@ -87,7 +92,7 @@
       mkDictyonos = profile: import ./default.nix {
         inherit system;
         nixpkgs-src = nixpkgs-sixos;
-        lixPkgs = import nixpkgs-lix { inherit system; };
+        inherit lixPkgs;
         sixos-src = sixos;
         infuse-src = infuse;
         inherit profile;
@@ -115,6 +120,17 @@
       rootfsMinimal = mkRootfs "minimal" dictyonosMinimal;
       rootfsDev = mkRootfs "dev" dictyonosDev;
 
+      # Self-bootable disk image: MBR + FAT32 boot partition with Limine and a
+      # multiboot2 copy of the kernel/initrd, plus the standard rootfs as the
+      # ext2 second partition (root=/dev/vda2). It reuses the artifacts above;
+      # only the kernel copy inside the image is patched (boot-image.nix).
+      bootImage = import ./boot-image.nix {
+        pkgs = lixPkgs;
+        inherit kernel rootfs;
+        initramfs = dictyonos.initramfs;
+        configuration = dictyonos.configuration;
+      };
+
       # One-shot launcher: bakes every artifact path in and defers to the
       # script, which still accepts the DICTYONOS_* overrides. qemu, e2fsprogs
       # and openssh are put on PATH because the launcher runs the machine, makes
@@ -129,6 +145,14 @@
         export DICTYONOS_CONFIG=${dictyonos.configuration}
         exec ${./scripts/run-vm.sh} "$@"
       '';
+
+      # Same launcher, in image mode: QEMU gets no -kernel/-initrd/-append and
+      # boots the disk image through SeaBIOS and Limine instead.
+      runImageVm = dictyonos.pkgs.writeShellScriptBin "dictyonos-run-vm-image" ''
+        export PATH="${dictyonos.pkgs.qemu}/bin:${dictyonos.pkgs.e2fsprogs}/bin:${dictyonos.pkgs.openssh}/bin:$PATH"
+        export DICTYONOS_BOOT_IMAGE=${bootImage}/dictyonos-bootable.img
+        exec ${./scripts/run-vm.sh} "$@"
+      '';
     in
     {
       packages.${system} = {
@@ -136,6 +160,7 @@
         default = rootfs;
 
         inherit rootfs kernel;
+        inherit bootImage;
         rootfs-minimal = rootfsMinimal;
         rootfs-dev = rootfsDev;
         inherit (dictyonos) initramfs;
@@ -147,9 +172,18 @@
         system-dev = dictyonosDev.configuration;
       };
 
-      apps.${system}.default = {
-        type = "app";
-        program = "${runVm}/bin/dictyonos-run-vm";
+      apps.${system} = {
+        default = {
+          type = "app";
+          program = "${runVm}/bin/dictyonos-run-vm";
+        };
+
+        # Boot the self-bootable disk image instead of handing the kernel to
+        # QEMU directly: `AUTO=1 nix run .#boot-image`.
+        boot-image = {
+          type = "app";
+          program = "${runImageVm}/bin/dictyonos-run-vm-image";
+        };
       };
 
       devShells.${system} = {

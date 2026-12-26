@@ -22,6 +22,10 @@ on:
 
 permissions:
   contents: write
+  # Keyless signing: cosign exchanges this job's GitHub OIDC token for a
+  # short-lived Fulcio certificate, so there is no long-lived signing key to
+  # leak.  No other step uses this token.
+  id-token: write
 
 # Re-pushing a tag (to attach a fixed build, say) replaces the release in
 # place; only the newest run should touch its assets.
@@ -44,12 +48,37 @@ jobs:
         uses: DeterminateSystems/nix-installer-action@main
 
       - name: Build the machine
-        run: nix build .#kernel .#initramfs .#rootfs .#system
+        run: nix build .#kernel .#initramfs .#rootfs .#system .#bootImage
 
       # zstd comes out of nixpkgs, so the archive does not depend on what the
       # runner image happens to ship.
       - name: Assemble the prebuilt bundle
         run: nix shell nixpkgs#zstd --command ./scripts/make-release-bundle.sh "dictyonos-$GITHUB_REF_NAME-x86_64"
+
+      # The SHA256SUMS manifest is what a downloader verifies every other
+      # asset against, so its own provenance is what gets signed.  cosign
+      # uses the job's OIDC identity (workflow release.yml, ref refs/tags/v*)
+      # and writes a Sigstore bundle next to the manifest; see
+      # docs/VERIFY-RELEASE.md for the verification command.  No key is
+      # stored in the repository.
+      - name: Sign SHA256SUMS (keyless)
+        run: |
+          nix shell nixpkgs#cosign --command \
+            cosign sign-blob --yes \
+              --bundle dist/SHA256SUMS.sigstore.json \
+              dist/SHA256SUMS
+
+      # Verify what we just signed before anything is published: a signature
+      # that does not verify under this run's own workload identity would only
+      # fail for the downloader, and the smoke test below takes a while.
+      - name: Verify the SHA256SUMS signature
+        run: |
+          nix shell nixpkgs#cosign --command \
+            cosign verify-blob \
+              --bundle dist/SHA256SUMS.sigstore.json \
+              --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              dist/SHA256SUMS
 
       # Boot the archive itself, not the flake outputs: this is what catches a
       # packaging step that dropped a file or paired the wrong kernel with the
@@ -90,6 +119,7 @@ jobs:
           title=$(git for-each-ref --format='%(contents:subject)' "refs/tags/$GITHUB_REF_NAME")
           body=$(git for-each-ref --format='%(contents:body)' "refs/tags/$GITHUB_REF_NAME")
           archive="dist/dictyonos-$GITHUB_REF_NAME-x86_64-qemu.tar.zst"
+          boot_image="dist/dictyonos-$GITHUB_REF_NAME-x86_64-bootable.img.zst"
           # gh release edit has no --notes-from-tag, so read the annotation
           # here and hand both commands the subject and the body.
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
@@ -97,9 +127,11 @@ jobs:
             # old build: replace its notes and its assets (--clobber).
             gh release edit "$GITHUB_REF_NAME" --title "$title" --notes "$body"
             gh release upload "$GITHUB_REF_NAME" --clobber \
-              "$archive" dist/asterinas-osdk-bin.elf dist/SHA256SUMS
+              "$archive" "$boot_image" dist/asterinas-osdk-bin.elf \
+              dist/BUILD-INFO dist/SHA256SUMS dist/SHA256SUMS.sigstore.json
           else
             gh release create "$GITHUB_REF_NAME" --verify-tag \
               --title "$title" --notes "$body" \
-              "$archive" dist/asterinas-osdk-bin.elf dist/SHA256SUMS
+              "$archive" "$boot_image" dist/asterinas-osdk-bin.elf \
+              dist/BUILD-INFO dist/SHA256SUMS dist/SHA256SUMS.sigstore.json
           fi

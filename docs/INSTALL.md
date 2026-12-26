@@ -11,20 +11,23 @@ of a run that proves the claims below still hold.
 dictyonos boots as a QEMU virtual machine on an `x86_64-linux` host with Nix.
 That is the supported configuration, and the only one the acceptance exercises:
 
-* no bare-metal boot: there is no bootloader, no install media, no ESP. The
-  image is handed to QEMU with `-kernel`, and `/dev/vda` is the root filesystem
-  with `readonly=on`;
+* no bare-metal boot: direct kernel boot hands the kernel and initramfs to QEMU
+  with `-kernel`/`-initrd` and attaches the rootfs as `/dev/vda`; the optional
+  self-bootable image boots through SeaBIOS -> Limine (BIOS) -> multiboot2 from
+  a raw disk image. There is no install media, no UEFI/ESP entry and no physical
+  disk install; both modes are QEMU-only;
 * no installer: nothing partitions a disk for you, nothing writes to a physical
-  device, and stage 1 expects to find `/dev/vda` and (optionally) `/dev/vdb`
-  already there;
+  device, and stage 1 finds the root device from `root=` on the command line
+  (`/dev/vda` in direct mode, `/dev/vda2` in image mode) and the optional state
+  disk as `/dev/vdb`;
 * `x86_64` only: Asterinas' AArch64 support is still early, so no `aarch64-linux`
   output is promised;
 * no multi-user story: the guest has a single `root` account, reachable over ssh
   with a key the launcher generates. There is no login prompt, no password and no
   user management.
 
-A minimal install is therefore: a checkout, `nix run`, and a directory the
-launcher owns.
+A minimal install is therefore: a checkout, `nix run` (or `nix run .#boot-image`
+for the bootable image), and a directory the launcher owns.
 
 ## What the host needs
 
@@ -43,6 +46,9 @@ Disk space, with the numbers the build actually produces:
   That is several GiB; the only measured figure in this repository is the 596 MiB
   image itself, so treat the store number as a budget rather than a measurement,
   or let `nixConfig` substitute the cached outputs;
+* the self-bootable image (`packages.bootImage`) is another 661 MiB: a 64 MiB
+  FAT32 boot partition plus the same 596 MiB ext2 rootfs as partition 2. Direct
+  boot does not need it; `nix run .#boot-image` builds it on demand;
 * every state disk is a separate `512 MiB` ext2 file under the working
   directory — sparse, so it only costs what was actually written. Delete it and
   it comes back on the next run;
@@ -72,15 +78,20 @@ substituted instead of built. What happens on the first run, in order:
 
 1. the flake builds or substitutes `packages.kernel` (the Asterinas ELF),
    `packages.initramfs` (stage 1) and `packages.rootfs` (the 596 MiB ext2
-   image), plus `packages.system`, the sixos configuration they boot;
+   image), plus `packages.system`, the sixos configuration they boot. Image mode
+   also builds `packages.bootImage`, which carries the same artifacts plus
+   Limine and the rootfs as a raw disk;
 2. the launcher creates `${DICTYONOS_WORKDIR:-$PWD/.dictyonos-vm}/` and, because
    no state disk exists yet, a fresh `512 MiB` ext2 disk at `state.ext2` inside
    it;
 3. it generates a throwaway ed25519 keypair there and hands the public half to
-   the guest on the kernel command line, so `ssh` works on the first boot
-   without any provisioning step;
-4. QEMU starts with `/dev/vda` set to the image (`readonly=on`) and `/dev/vdb`
-   set to the state disk, and the serial console is attached to your terminal;
+   the guest on the kernel command line in direct mode, so `ssh` works on the
+   first boot without any provisioning step. Image mode has no host-supplied
+   command line, so it writes the public key into
+   `/root/.ssh/authorized_keys` on the state disk instead (see the next section);
+4. QEMU starts with `/dev/vda` set to the rootfs (direct) or the whole bootable
+   image (image mode), always `readonly=on`, and `/dev/vdb` set to the state
+   disk; the serial console is attached to your terminal;
 5. `ssh -i .dictyonos-vm/id_ed25519 -p 2222 root@127.0.0.1` works as soon as
    dropbear is up — the key matters, because dropbear only receives the public
    half and there is no password login. Stop the
@@ -103,6 +114,52 @@ run writes `./serial.log`; an `AUTO=1` run adds `./serial.host.log` (host-side
 ssh, `e2fsck` and `debugfs` evidence) and, when it runs the second boot,
 `./serial-boot2.log`. `ROLLBACK=1` boots once only, so it writes no boot-2 log.
 All of them match the `*.log` ignore rule.
+
+## Booting the self-bootable image
+
+Direct kernel boot remains the default. The flake also builds a raw,
+self-bootable disk image, `packages.bootImage`:
+
+```sh
+nix build .#bootImage
+./scripts/make-bootable-image.sh -o dictyonos-bootable.img   # same build, copies the file out
+nix run .#boot-image                                         # interactive, image mode
+AUTO=1 nix run .#boot-image                                  # acceptance, image mode
+```
+
+`nix build .#bootImage` leaves the image at `result/dictyonos-bootable.img`;
+`scripts/make-bootable-image.sh` prints its store path (and copies it with
+`-o`). The image is 661 MiB and has a DOS MBR partition table: partition 1
+(64 MiB, FAT32, bootable) holds Limine 12.5.2 (`/boot/limine/limine-bios.sys`),
+`/boot/limine/limine.conf`, a multiboot2 copy of the kernel ELF and the stage-1
+initramfs; partition 2 (596 MiB) is the standard ext2 rootfs. The command line
+in `limine.conf` comes from `<configuration>/boot/kernel-params` with
+`root=/dev/vda` rewritten to `root=/dev/vda2`. It has two entries,
+`dictyonos (nextboot)` (the default) and `dictyonos (prevboot, rollback)`, which
+appends `dictyonos.rollback=1`. Limine waits 5 seconds on the serial console
+before booting entry 1.
+
+In image mode `scripts/run-vm.sh` gives QEMU no `-kernel`, `-initrd` or
+`-append`: the raw image is attached read-only as modern-only virtio-blk
+`/dev/vda`, the state disk stays `/dev/vdb`, and SeaBIOS boots the image, Limine
+loads the kernel/initramfs and stage1 mounts `/dev/vda2` as the read-only root.
+Because the command line is baked into the image, `CMDLINE` is ignored in image
+mode (the launcher warns), and the launcher seeds its throwaway SSH public key
+into `/root/.ssh/authorized_keys` on the state disk with `debugfs` before boot
+instead of passing it on the command line.
+
+The kernel copy in the image is patched by `scripts/patch-boot-kernel.py`
+(`e_machine` restored to EM_X86_64, multiboot2 header rewritten to request a
+framebuffer and drop the ACPI request); `packages.kernel` and direct boot are
+unchanged. See README gotchas 15 and 16 for why. To boot an already built image
+by hand:
+
+```sh
+DICTYONOS_BOOT_IMAGE=/path/to/dictyonos-bootable.img ./scripts/run-vm.sh
+```
+
+The image is raw (not compressed); compress it to distribute, e.g.
+`zstd -19 dictyonos-bootable.img` into `dictyonos-bootable.img.zst`.
 
 ## Profiles: minimal, standard and dev
 
@@ -136,8 +193,10 @@ only.
 
 ## The state disk: what persists, and what does not
 
-`/dev/vda` is a content-addressed artifact and stays read-only. Two things need
-to be writable, so both live on the state disk:
+`/dev/vda` is a content-addressed artifact and stays read-only (in image mode
+the whole raw image is read-only and the rootfs is its partition 2, mounted from
+`/dev/vda2`; the state disk is still `/dev/vdb`). Two things need to be
+writable, so both live on the state disk:
 
 * `/var` is grafted onto `/dev/vdb`, with `/var/nix-var` bind-mounted over
   `/nix/var` — that is where the Lix database, the profiles and the daemon
@@ -185,16 +244,20 @@ keeps running what it booted, and only the next boot reads a recorded choice.
 
 * **a new image** — `nix run` from a newer checkout — replaces the kernel, stage
   1 and the userspace the image carries. The kernel arrives through `-kernel`,
-  so only a new QEMU invocation can change it;
+  so only a new QEMU invocation can change it. In image mode the new
+  `packages.bootImage` carries its own kernel copy, `limine.conf` and rootfs, so
+  `nix run .#boot-image` swaps all of them at once, but the state disk's
+  `nextboot` still overrides the configuration;
 * **a new generation** — `dictyonos-switch` — changes which configuration's
   `boot/init` stage 1 hands off to. That is userspace only:
   `<configuration>/boot/kernel` is a placeholder the boot path never reads
   (`default.nix:180-189`).
 
 Nothing in this repository has ever booted two genuinely different
-configurations: CI builds one image, boots it, then rolls that same image back
-(`.github/workflows/ci.yml:125-136`), and the "new generation" the acceptance
-switches to is a copy of the running closure (`scripts/run-vm.sh:439-445`). Treat
+configurations: CI builds one image, boots it, then rolls that same image back,
+and repeats both boots from the bootable image (`.github/workflows/ci.yml`); the
+"new generation" the acceptance switches to is a copy of the running closure
+(`scripts/run-vm.sh`). Treat
 the cross-image cases below as documented behaviour of stage 1, not as tested
 procedures.
 
@@ -212,6 +275,7 @@ then boot as usual against the same state disk:
 
 ```sh
 nix run
+nix run .#boot-image    # if you boot the self-bootable image
 ```
 
 Skipping that step does not upgrade: stage 1 reads `nextboot` before
@@ -247,7 +311,7 @@ next `state-sync` tick. It refuses anything that is not a sixos configuration
 (no `boot/init`) or outside `/nix/store`, because a path that will not exist on
 the next boot is not a choice.
 
-Boot order, from `stage1-init.sh:173-178`: `prevboot` when the command line
+Boot order, from `stage1-init.sh`: `prevboot` when the command line
 carries `dictyonos.rollback=1`, then `nextboot`, then `configuration=` from the
 command line. A candidate whose directory is really gone from the merged
 `/nix/store` is skipped with a message instead of stopping the boot — but a path
@@ -256,8 +320,8 @@ kept in the state disk's upper layer is not gone, which is why clearing
 
 ## Rolling back
 
-The rollback is one kernel command line argument, and the launcher is what
-writes the command line, so you pass it through `CMDLINE`:
+In direct mode the rollback is one kernel command line argument, and the
+launcher is what writes the command line, so you pass it through `CMDLINE`:
 
 ```sh
 CONFIG="$(nix build --no-link --print-out-paths .#system)"
@@ -270,8 +334,16 @@ with `ROLLBACK=1` as the shorthand the CI job uses:
 ROLLBACK=1 nix run
 ```
 
+In image mode `CMDLINE` is ignored; the same rollback is a Limine menu choice.
+`AUTO=1 ROLLBACK=1 nix run .#boot-image` makes the launcher send Down + Enter to
+select the second entry, `dictyonos (prevboot, rollback)`, whose command line
+ends in `dictyonos.rollback=1`. In an interactive image-mode run
+(`ROLLBACK=1` without `AUTO=1`) the launcher prints a reminder instead of
+typing for you; pick that entry in the Limine menu during its 5-second timeout.
+
 `dictyonos.rollback=1` makes stage 1 try `prevboot` first, then `nextboot`, then
-the command line's `configuration=`. `prevboot` is the `nextboot` that
+the command line's `configuration=` (in image mode that is the `configuration=`
+baked into `limine.conf`). `prevboot` is the `nextboot` that
 `dictyonos-switch` recorded last time, so exactly one step back is kept — and it
 only exists after a switch. On a fresh state disk stage 1 seeds `nextboot` from
 the image and leaves `prevboot` alone, so `ROLLBACK=1` there is a no-op that
@@ -292,16 +364,20 @@ The failure modes are specific, and so are the ways out.
 
 | symptom | what it means | what to do |
 | --- | --- | --- |
-| `FATAL: could not mount the system image`, then a shell | `/dev/vda` was not attached, or is not the ext2 image | run through `nix run`; do not start QEMU by hand without the `-drive` for vda |
+| `FATAL: could not mount the system image`, then a shell | the `root=` device was not attached, or is not the ext2 image: `/dev/vda` in direct mode, `/dev/vda2` in image mode | run through `nix run` (direct) or `nix run .#boot-image` (image); do not attach the raw image where direct mode expects the ext2 rootfs, or vice versa |
+| image mode hangs before the kernel starts, or never shows a Limine menu | SeaBIOS did not boot from the image | launch through `nix run .#boot-image` / `DICTYONOS_BOOT_IMAGE=... ./scripts/run-vm.sh`; the image must be `/dev/vda` and attached modern-only virtio-blk |
 | `no state disk; /var will be a tmpfs` | `/dev/vdb` is absent or unreadable | the machine boots but nothing persists; check the state disk path and permissions |
 | `warning: could not mount an overlay on /nix/store; the store stays read-only` | the overlay's upper layer could not be set up | the machine boots as a read-only appliance; rebuild the state disk with `EPHEMERAL=1` |
 | the next boot does not reach s6 after a switch | the recorded generation does not start | `ROLLBACK=1 nix run`, i.e. `dictyonos.rollback=1` on the command line |
 | `127.0.0.1:2222 is already in use` | another VM still holds the port | stop it, or `SSH_PORT=2200 nix run` |
-| ssh is refused, but the serial console works | dropbear is up but bound to loopback only, or the key is not the generated one | pass `-i .dictyonos-vm/id_ed25519`; `NET=0` skips the host-side port forward and key injection |
+| ssh is refused, but the serial console works | dropbear is up but bound to loopback only, or the key is not the generated one | pass `-i .dictyonos-vm/id_ed25519`; in image mode the launcher rewrites `/root/.ssh/authorized_keys` on the state disk before boot, so rerun the image-mode launcher; `NET=0` skips the host-side port forward and key injection |
 | the run stops at `TIMEOUT` | the wall clock ran out — it is not a hang detector | `TIMEOUT=1800` for interactive work, `loglevel=info` in `CMDLINE` for Asterinas' per-syscall trace |
 
-There is **no dedicated rescue mode** — no single-user target, no boot menu, no
-installer to fall back to — but the machine does not go dark either. Stage 1's
+There is **no dedicated rescue mode** — no single-user target, no installer to
+fall back to, and direct kernel boot has no boot menu. (Image mode has Limine's
+two-entry menu on the serial console, but both entries run the same kernel and
+initramfs with only the rollback marker differing, so it is a generation
+selector, not a rescue menu.) The machine does not go dark either. Stage 1's
 `die()` prints `[dictyonos-init] FATAL: ...` and drops to a busybox shell on the
 console (`stage1-init.sh:20`), and sixos runs `s6-linux-init-early-getty` on
 `ttyS0`, so an activation that aborts leaves a root shell as well. Those shells
@@ -329,7 +405,7 @@ following hold:
   then stops QEMU itself;
 * on boot 2 the guest finds `/var/persist-early` = `early`, `/var/persist-late`
   = `late` and the store path it built on boot 1, and prints
-  `REBOOT-PERSISTENCE-OK` (`scripts/run-vm.sh:468`);
+  `REBOOT-PERSISTENCE-OK` (`scripts/run-vm.sh`);
 * the host reads the same two files back out of the image with `debugfs`, and the
   dropbear host key it dumped on boot 2 is byte-identical to boot 1's;
 * boot 2 reports `handing off to /nix/store/dictyonos-generation-2/boot/init
@@ -343,10 +419,26 @@ is not a failure. [ACCEPTANCE.md](../ACCEPTANCE.md) records a full run;
 pushes to `main` and on pull requests, plus a `ROLLBACK=1` boot that has to come
 up on `prevboot`.
 
+The same checks run against the self-bootable image:
+
+```sh
+AUTO=1 nix run .#boot-image
+```
+
+It must pass the same two boots and ssh checks with no `-kernel`/`-initrd`/
+`-append`; the serial transcript starts at SeaBIOS and Limine, and stage1 must
+mount `/dev/vda2`. `AUTO=1 ROLLBACK=1 nix run .#boot-image` on the same state
+disk must come up on `prevboot` via Limine's second entry. CI runs both direct
+and image acceptance plus their rollbacks, with the image run in
+`image-acceptance/` so its state disk and transcripts are separate.
+
 ## Deliberately not supported
 
-* an installer, partitioning, or writing to a physical disk;
-* bare metal, UEFI, PXE, or any bootloader (see README "Why not ownerboot / kexec?");
+* an installer, partitioning a physical disk, or writing to a physical disk (the
+  bootable image is built by Nix and attached read-only);
+* bare metal, UEFI, PXE, or installing a bootloader on a physical disk. Direct
+  boot has no bootloader; image mode uses Limine's BIOS build through SeaBIOS
+  inside QEMU (see README "Why not ownerboot / kexec?");
 * `aarch64`, and any platform the acceptance does not exercise;
 * multi-user, passwords, or account management;
 * hot switching, automatic rollback after a failed boot, and rescue tooling
@@ -358,5 +450,9 @@ disagree — the code wins:
 
 * state disk creation, key generation, port checks: `scripts/run-vm.sh`;
 * generation order, overlayfs, `state-sync`, fallbacks: `stage1-init.sh`;
+* the bootable image, Limine config and kernel copy patch: `boot-image.nix`,
+  `scripts/make-bootable-image.sh`, `scripts/patch-boot-kernel.py`;
+* image mode (disk attachment, state-disk SSH seeding, Limine rollback
+  keystrokes): `scripts/run-vm.sh`;
 * profiles and the `prevboot` handover: `scripts/dictyonos-switch`;
 * the acceptance the claims above come from: `ACCEPTANCE.md`.

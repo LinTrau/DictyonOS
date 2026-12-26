@@ -36,26 +36,54 @@ CMDLINE="$($BB cat /proc/cmdline)"
 msg "kernel cmdline: $CMDLINE"
 
 CONFIGURATION=""
+ROOT_DEV=""
 for x in $CMDLINE; do
     case "$x" in
         configuration=*) CONFIGURATION="${x#configuration=}" ;;
+        root=*)          ROOT_DEV="${x#root=}" ;;
     esac
 done
 msg "configuration=$CONFIGURATION"
+msg "root=$ROOT_DEV"
 
 NEWROOT=/sysroot
 
 # --- read-only system image ------------------------------------------------
-# /dev/vda is attached with readonly=on. Mount it read-only regardless, so the
+# The system image is attached read-only. Mount it read-only regardless, so the
 # system behaves the same whether or not the launcher remembered the flag.
+#
+# Two layouts are supported from the same initramfs:
+#
+#   direct QEMU boot  /dev/vda is the whole ext2 system image, root=/dev/vda
+#   bootable image    /dev/vda is the raw disk: partition 1 is the FAT boot
+#                     partition and partition 2 is the ext2 system image,
+#                     root=/dev/vda2
+#
+# root= on the command line is authoritative and is tried first. If it is
+# missing (or does not mount), fall back to the whole-disk and partition names
+# the two layouts use, in order. /dev/vdb is deliberately never a candidate:
+# that is the writable state disk and must not be mistaken for the system.
 ROOT=""
-for dev in /dev/vda /dev/sda; do
-    [ -b "$dev" ] || continue
-    if $BB mount -t ext2 -o ro "$dev" "$NEWROOT"; then ROOT="$dev"; break; fi
-done
+try_root() {
+    _dev="$1"
+    [ -b "$_dev" ] || return 1
+    if $BB mount -t ext2 -o ro "$_dev" "$NEWROOT"; then
+        ROOT="$_dev"
+        return 0
+    fi
+    return 1
+}
+if [ -n "$ROOT_DEV" ]; then
+    try_root "$ROOT_DEV" || true
+fi
+if [ -z "$ROOT" ]; then
+    for dev in /dev/vda2 /dev/vda1 /dev/vda /dev/sda2 /dev/sda1 /dev/sda; do
+        try_root "$dev" && break
+    done
+fi
 if [ -z "$ROOT" ]; then
     msg "block devices:"
-    $BB ls -l /dev | $BB grep "^b" || true
+    $BB ls -l /dev/vd* /dev/sd* 2>/dev/null || true
     die "could not mount the system image"
 fi
 msg "mounted read-only system image from $ROOT on $NEWROOT"

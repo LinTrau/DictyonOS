@@ -104,16 +104,29 @@ measurable guest is already visible.
 
 ## Boot flow
 
+There are two ways in, sharing the same kernel, initramfs and root filesystem:
+
+* **Direct kernel boot** (the default, `nix run`): QEMU is handed the kernel with
+  `-kernel`, the initramfs with `-initrd`, and the rootfs as a read-only ext2
+  disk on `/dev/vda`. No bootloader is involved.
+* **Bootable image** (`nix run .#boot-image`): QEMU gets only a raw disk image.
+  SeaBIOS boots Limine from the image's FAT boot partition, Limine reads
+  `limine.conf` and loads a multiboot2 copy of the kernel and the initramfs, and
+  passes a command line with `root=/dev/vda2`; stage1 then mounts partition 2 of
+  that same image as the read-only root. The image is built by
+  `packages.bootImage` (see below).
+
 ```
-QEMU  -kernel + -initrd + -drive(readonly vda) + -drive(rw vdb)     direct kernel boot: no GRUB, no kexec
-  |
+QEMU  direct: -kernel + -initrd + -append, read-only vda + rw vdb    no GRUB, no kexec
+  or  image : raw disk as read-only vda (p1 FAT boot, p2 ext2 root); no -kernel
+  |  image path: SeaBIOS -> Limine (BIOS) -> multiboot2 -> the same kernel and initrd
   v
 Asterinas kernel
   |  unpacks initramfs.cpio.gz, runs /init as PID 1
   v
 [dictyonos-init]                                 initramfs.nix + stage1-init.sh
   |  mount proc / sys / devtmpfs, link /dev/ptmx
-  |  mount -t ext2 -o ro /dev/vda -> /sysroot    the system image: configuration + store
+  |  mount -t ext2 -o ro <root=> -> /sysroot     /dev/vda (direct) or /dev/vda2 (image): configuration + store
   |  mount -t ext2 -o rw /dev/vdb -> /var        the writable state disk
   |  bind /var/nix-var over /nix/var             nextboot/prevboot live there
   |  overlay /nix/store: lower = vda, upper = /var/nix-store-upper
@@ -139,9 +152,12 @@ sixos normally boots through `ownerboot`, which hands the new system to the
 kernel with `kexec`. Asterinas does not implement `kexec`, so that path is
 unusable here. Instead the sixos *configuration closure*, the same derivation
 `mkConfiguration` produces and normally feeds to kexec, is shipped as the
-root filesystem and booted with QEMU's direct kernel boot. sixos itself is
-untouched: its own `boot/kernel-params` file already supplies the
-`configuration=` parameter that `rc.init` knows how to consume.
+root filesystem and booted either with QEMU's direct kernel boot (the default)
+or from the self-bootable disk image, whose Limine multiboot2 entries run the
+same kernel and initramfs; both avoid kexec, and the image path needs the
+kernel-copy patch described in gotcha 15. sixos itself is untouched: its own
+`boot/kernel-params` file already supplies the `configuration=` parameter that
+`rc.init` knows how to consume.
 
 ## Layout
 
@@ -153,7 +169,10 @@ vendor.nix                     the cargo vendor FOD + the offline .cargo/config.
 initramfs.nix                  builds the stage-1 cpio.gz (static busybox + /init)
 stage1-init.sh                 the stage-1 /init itself
 rootfs.nix                     pure derivation that emits rootfs.ext2
+boot-image.nix                 assembles the self-bootable disk image (Limine + multiboot2 + rootfs)
 scripts/run-vm.sh              boots the result under QEMU
+scripts/make-bootable-image.sh builds packages.bootImage and prints the image path
+scripts/patch-boot-kernel.py   patches the kernel copy embedded in that image for Limine
 scripts/dictyonos-switch       records which configuration the next boot starts
 scripts/merge-cargo-locks.py   merges the three Cargo.lock files the build needs
 scripts/vendor-git-deps.py     rewrites asterinas git dependencies into path deps
@@ -165,6 +184,13 @@ scripts/vendor-git-deps.py     rewrites asterinas git dependencies into path dep
 git clone https://github.com/LinTrau/dictyonos
 cd dictyonos
 nix run                       # builds kernel + initramfs + rootfs, then boots QEMU
+```
+
+To boot the self-bootable disk image instead, build and launch
+`packages.bootImage`:
+
+```sh
+nix run .#boot-image          # SeaBIOS -> Limine -> multiboot2; no host -kernel
 ```
 
 Full installation, upgrade, rollback and recovery details: [docs/INSTALL.md](docs/INSTALL.md).
@@ -211,7 +237,9 @@ nix build --no-link --print-out-paths --expr 'derivation { name = "hi";
 | `packages.system-minimal` / `packages.system-dev` | the sixos configurations behind those two profiles |
 | `packages.system` | the sixos top-level configuration derivation |
 | `packages.initramfs` | the stage-1 `initramfs.cpio.gz` |
+| `packages.bootImage` | the 661 MiB raw disk image: MBR, FAT32 boot partition with Limine + multiboot2 kernel copy + initrd, and the ext2 rootfs as partition 2 |
 | `apps.default` | one-shot QEMU launcher |
+| `apps.boot-image` | the same launcher in image mode: attaches the image instead of passing `-kernel`/`-initrd`/`-append` |
 | `devShells.kernel` | the Asterinas toolchain (Rust nightly + OSDK prerequisites) |
 
 ### Running the VM
@@ -225,26 +253,40 @@ NET=0 nix run                            # boot without a NIC (and without ssh)
 SSH_PORT=2200 nix run                    # forward a different host port
 TIMEOUT=300 nix run                      # give up after N seconds
 MEM=16G SMP=4 nix run                    # more resources
+nix run .#boot-image                     # interactive, booted from the disk image
+AUTO=1 nix run .#boot-image             # the same acceptance, booted from the image
+DICTYONOS_BOOT_IMAGE=img ./scripts/run-vm.sh   # launch an existing disk image
 ```
 
 Useful environment variables: `DICTYONOS_KERNEL_ELF`, `DICTYONOS_ROOTFS`,
 `DICTYONOS_INITRAMFS`, `DICTYONOS_CONFIG`, `DICTYONOS_STATE`,
-`DICTYONOS_WORKDIR`, `CMDLINE`, `NET`, `MEM`, `SMP`, `CPU`,
+`DICTYONOS_WORKDIR`, `DICTYONOS_BOOT_IMAGE` (alias `IMAGE`), `CMDLINE`, `NET`, `MEM`, `SMP`, `CPU`,
 `TIMEOUT`, `QEMU_BIN`, `ENABLE_KVM`, `AUTO`, `AUTO_WAIT`, `BOOT2`,
 `STEP_WAIT`, `HALT_WAIT`, `SERIAL_LOG`, `SERIAL_LOG_BOOT2`,
 `SERIAL_LOG_HOST`, `SSH_KEY`, `SSH_PORT`, `SSH_WAIT`.
 
 `CMDLINE` is handy for debugging: appending `loglevel=info` to it restores
-Asterinas' per-syscall trace.
+Asterinas' per-syscall trace. It applies to direct boot only; image mode prints
+a warning and ignores it, because the image's command line is baked into
+`limine.conf`. Direct boot stays the default. In image mode the launcher seeds
+its throwaway SSH public key into `/root/.ssh/authorized_keys` on the state
+disk instead of passing it on the command line, and `AUTO=1 ROLLBACK=1` makes
+the launcher choose the `dictyonos (prevboot, rollback)` Limine menu entry
+(entry 2) instead of appending `dictyonos.rollback=1` to a host-supplied command
+line. In an interactive image-mode run, pick that entry in the Limine menu
+yourself within its 5-second timeout.
 
 ### The two disks
 
-`/dev/vda` is the system image, attached with `readonly=on`. It is a
-content-addressed, shareable artifact, so ideally nothing writes to it. One
+`/dev/vda` is the system image, attached with `readonly=on`. In direct mode it
+is the whole ext2 rootfs; in image mode it is the raw disk image, with a 64 MiB
+FAT32 boot partition (p1) and the ext2 rootfs as partition 2 (p2), and stage1
+mounts whichever device `root=` names (`/dev/vda` direct, `/dev/vda2` image).
+It is a content-addressed, shareable artifact, so ideally nothing writes to it. One
 directory cannot avoid being written to, though: `/nix/store` is where Lix puts
 everything it builds or fetches, and a store that cannot be written to makes the
 guest a read-only appliance. So stage1 mounts an overlayfs there: `/dev/vda`'s
-store is the lower layer and `/var/nix-store-upper`, which lives on the state
+store (partition 2 in image mode) is the lower layer and `/var/nix-store-upper`, which lives on the state
 disk described below, is the upper one. `nix store add-file` and `nix build`
 in the guest land in the upper layer, and everything else on `/dev/vda` stays
 read-only. If the mount fails, stage1 falls back to a read-only bind-mount, says
@@ -486,8 +528,35 @@ closure into the image instead of a 20 MB one.
     15 has a hash (0) which is invalid`, `i_blocks is 8, should be 16` and
     `Block bitmap differences`, all of them in the directory overlayfs uses as
     its upper layer. Nothing in the guest notices, files read back correctly, and
-    the disk is disposable. Do not run a *repairing* `e2fsck` on one you care
-    about, though.
+   the disk is disposable. Do not run a *repairing* `e2fsck` on one you care
+   about, though.
+15. **Limine cannot load the Asterinas kernel as built.** Three assumptions
+    clash. First, cargo-osdk patches the ELF `e_machine` to EM_386 so QEMU's
+    `-kernel` multiboot loader accepts it, but Limine decides the ELF class from
+    `e_machine` and would load the 64-bit kernel as 32-bit. Second, Limine's
+    BIOS loader always supplies a multiboot2 framebuffer tag, and without a
+    framebuffer request tag it picks the EGA text buffer at `0xb8000`;
+    Asterinas' framebuffer component then panics in `IoMem::acquire`
+    (`AccessDenied`), because `IoMem` only covers PCI MMIO above the top of low
+    memory. Third, the kernel's header requests an ACPI_NEW (RSDP) tag as
+    required, and Limine aborts with `multiboot2: XSDP requested but not
+    found`. `boot-image.nix` therefore patches a *copy* of the kernel ELF
+    (`scripts/patch-boot-kernel.py`): it sets `e_machine` back to EM_X86_64,
+    replaces `.multiboot2_header` with a 48-byte header that requests an
+    optional framebuffer (`1024x768x32`) and drops the information-request and
+    entry-address tags (Limine uses `e_entry` and still supplies the memory map,
+    command line, module and bootloader-name tags). The direct-boot kernel
+    derivation is untouched; without an ACPI tag Asterinas falls back to
+    `ScanBios` exactly as it does under `-kernel`.
+16. **Asterinas misidentifies transitional virtio-pci devices.** Its
+    `VirtioPciModernTransport::new` maps a device ID at or below `0x1040` to
+    `device_id - 0x1000`, the transitional-to-modern offset applied in the wrong
+    direction: the transitional block ID `0x1001` becomes `1` (network), the
+    block driver never binds, and there is no `/dev/vda`. The image is therefore
+    attached modern-only (`disable-legacy=on`, `disable-modern=off`), the same
+    device model direct boot uses; SeaBIOS in both QEMU 8.2.7 and 11.1.2 boots
+    from it, and Asterinas sees `/dev/vda` with partitions `/dev/vda1` and
+    `/dev/vda2`.
 
 ## Verifying
 
@@ -520,16 +589,39 @@ the launcher reports that as the poweroff rather than waiting for `TIMEOUT`.
 Three transcripts come out of it: `./serial.log` (boot 1), `./serial-boot2.log`
 (boot 2) and `./serial.host.log` (ssh, `e2fsck`, `debugfs`). A captured run is
 in [ACCEPTANCE.md](ACCEPTANCE.md).
-[.github/workflows/ci.yml](.github/workflows/ci.yml) runs the same acceptance on
-every push and pull request, then one more boot with `ROLLBACK=1` on the same
-state disk, which has to come up on `prevboot` (`./serial-rollback.log`), and
-uploads all four transcripts either way.
+
+The same acceptance can be run against the self-bootable disk image:
+
+```sh
+AUTO=1 nix run .#boot-image
+```
+
+QEMU gets no `-kernel`, `-initrd` or `-append`; the transcript starts with
+`Limine 12.5.2 (x86-64, BIOS)` and the two-entry menu, then `multiboot2: Loading
+executable boot():/boot/kernel.elf`, and stage1 logs `mounted read-only system
+image from /dev/vda2 on /sysroot`. The SSH key is seeded into
+`/root/.ssh/authorized_keys` on the state disk instead of being passed on the
+command line. `AUTO=1 ROLLBACK=1 nix run .#boot-image` on the same state disk
+selects Limine's `dictyonos (prevboot, rollback)` entry and hands off to
+`prevboot`.
+
+[.github/workflows/ci.yml](.github/workflows/ci.yml) builds `packages.bootImage`
+and runs the direct acceptance on every push and pull request, then one more
+boot with `ROLLBACK=1` on the same state disk, which has to come up on
+`prevboot` (`./serial-rollback.log`). It then repeats both runs from the image
+in `image-acceptance/` with its own state disk, and uploads the transcripts
+from both modes either way.
 
 A release goes one step further: `./scripts/smoke-bundle.sh` unpacks the
 archive a release attaches, boots *that*, waits for ssh, runs a command in the
 guest and requires the machine to power itself off, and
 [.github/workflows/release.yml](.github/workflows/release.yml) runs it before
 publishing, so a bundle that does not boot is never attached to a tag.
+
+Release artifacts can be verified with [docs/VERIFY-RELEASE.md](docs/VERIFY-RELEASE.md):
+`sha256sum -c SHA256SUMS`, then check the keyless cosign signature over
+`SHA256SUMS` with `SHA256SUMS.sigstore.json`, and compare `BUILD-INFO`'s
+store paths and source revision with what you rebuilt.
 
 ## Known limitations
 
@@ -547,12 +639,21 @@ publishing, so a bundle that does not boot is never attached to a tag.
   background writeback (gotcha 11), so `/var` is committed by the `state-sync`
   service rather than by the kernel: anything written in the last half minute
   before the VM dies is lost, including a store path you just built.
+* **The bootable image is BIOS-only.** It boots through SeaBIOS and Limine's
+  BIOS build; there is no UEFI/ESP entry. Direct kernel boot stays the default
+  and needs no bootloader at all.
+* **Image-mode SSH keys come from the state disk.** The image's command line is
+  baked into `limine.conf` and cannot carry the launcher's key, so the launcher
+  rewrites `/root/.ssh/authorized_keys` on `/dev/vdb` before boot. A state disk
+  used only by direct boots does not have that file.
 * **A repairing `e2fsck` would damage the state disk** (gotcha 14). The
   acceptance only ever runs `e2fsck -fn`.
 * **Rolling back is manual.** `dictyonos.rollback=1` puts `prevboot` back in
   front for one boot; nothing notices by itself that a new generation failed to
   come up, and nothing makes the choice stick. A generation that breaks before
-  s6 starts still needs its `dictyonos.rollback=1` typed in by hand.
+  s6 starts still needs its `dictyonos.rollback=1` typed in by hand (direct
+  mode) or the `dictyonos (prevboot, rollback)` Limine entry selected (image
+  mode, or `ROLLBACK=1` which sends the keystrokes in AUTO mode).
 
 ## License & upstream credits
 

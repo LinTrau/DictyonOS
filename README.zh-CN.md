@@ -83,16 +83,26 @@ serverless microVM 被评判时看的那个短而确定的冷启动。而内容�
 
 ## 启动流程
 
+有两条路，内核、initramfs 和根文件系统是同一份：
+
+* **直接内核启动**（默认，`nix run`）：QEMU 通过 `-kernel` 拿到内核、`-initrd` 拿到 initramfs，
+  根文件系统是挂在 `/dev/vda` 上的只读 ext2 盘。全程不用 bootloader。
+* **可启动镜像**（`nix run .#boot-image`）：QEMU 只拿到一个原始磁盘镜像。SeaBIOS 从镜像的
+  FAT 启动分区启动 Limine，Limine 读 `limine.conf`，加载内核的多启动（multiboot2）副本和
+  initramfs，并传入带 `root=/dev/vda2` 的命令行；随后 stage1 把同一镜像的第 2 个分区挂成
+  只读根。镜像由 `packages.bootImage` 构建（见下文）。
+
 ```
-QEMU  -kernel + -initrd + -drive(readonly vda) + -drive(rw vdb)     直接内核启动：不用 GRUB，不用 kexec
-  |
+QEMU  direct: -kernel + -initrd + -append, read-only vda + rw vdb    不用 GRUB，不用 kexec
+  or  image : raw disk as read-only vda (p1 FAT boot, p2 ext2 root); no -kernel
+  |  image path: SeaBIOS -> Limine (BIOS) -> multiboot2 -> the same kernel and initrd
   v
 Asterinas 内核
   |  解开 initramfs.cpio.gz，以 PID 1 运行 /init
   v
 [dictyonos-init]                                 initramfs.nix + stage1-init.sh
   |  mount proc / sys / devtmpfs，链接 /dev/ptmx
-  |  mount -t ext2 -o ro /dev/vda -> /sysroot    系统镜像：configuration + store
+  |  mount -t ext2 -o ro <root=> -> /sysroot     /dev/vda（直接）或 /dev/vda2（镜像）：configuration + store
   |  mount -t ext2 -o rw /dev/vdb -> /var        可写状态盘
   |  bind /var/nix-var 到 /nix/var               nextboot/prevboot 就住在这里
   |  overlay /nix/store：lower = vda，upper = /var/nix-store-upper
@@ -117,8 +127,10 @@ s6-rc 服务：set-hostname、mounts.{proc,sys,dev.pts,dev.shm,tmp,""}、net-dhc
 sixos 平时通过 `ownerboot` 启动，用 `kexec` 把新系统交给内核。Asterinas 没实现 `kexec`，
 这条路走不通。这里的做法是把 sixos 的 *configuration closure*（也就是 `mkConfiguration`
 产出、平时喂给 kexec 的那个 derivation）直接当作根文件系统，用 QEMU 的直接内核启动来
-引导。sixos 本身没有动：它自己的 `boot/kernel-params` 文件本来就提供 `configuration=`
-参数，`rc.init` 认识它。
+引导（默认），或者从自启动磁盘镜像引导——镜像里的 Limine multiboot2 条目跑的是同一个
+内核和 initramfs。两条路都不用 kexec，镜像这条路需要坑 15 里说的内核副本补丁。sixos
+本身没有动：它自己的 `boot/kernel-params` 文件本来就提供 `configuration=` 参数，
+`rc.init` 认识它。
 
 ## 目录结构
 
@@ -130,7 +142,10 @@ vendor.nix                     cargo vendor 这个 FOD，以及离线的 .cargo/
 initramfs.nix                  构建 stage-1 cpio.gz（静态 busybox + /init）
 stage1-init.sh                 stage-1 的 /init 本体
 rootfs.nix                     产出 rootfs.ext2 的纯 derivation
+boot-image.nix                 组装自启动磁盘镜像（Limine + multiboot2 + rootfs）
 scripts/run-vm.sh              在 QEMU 里启动产物
+scripts/make-bootable-image.sh 构建 packages.bootImage 并打印镜像路径
+scripts/patch-boot-kernel.py   给镜像里那份内核副本打补丁供 Limine 使用
 scripts/dictyonos-switch       记录下一次启动用哪一份 configuration
 scripts/merge-cargo-locks.py   合并构建需要的三个 Cargo.lock
 scripts/vendor-git-deps.py     把 asterinas 的 git 依赖改写成 path 依赖
@@ -142,6 +157,12 @@ scripts/vendor-git-deps.py     把 asterinas 的 git 依赖改写成 path 依赖
 git clone https://github.com/LinTrau/dictyonos
 cd dictyonos
 nix run                       # 构建内核 + initramfs + rootfs，然后启动 QEMU
+```
+
+想改为启动自启动磁盘镜像，构建并启动 `packages.bootImage`：
+
+```sh
+nix run .#boot-image          # SeaBIOS -> Limine -> multiboot2；宿主机不传 -kernel
 ```
 
 安装、升级、回滚和救援的完整说明见 [docs/INSTALL.md](docs/INSTALL.md)。
@@ -185,7 +206,9 @@ nix build --no-link --print-out-paths --expr 'derivation { name = "hi";
 | `packages.system-minimal` / `packages.system-dev` | 这两个 profile 对应的 sixos configuration |
 | `packages.system` | sixos 顶层 configuration derivation |
 | `packages.initramfs` | stage-1 `initramfs.cpio.gz` |
+| `packages.bootImage` | 661 MiB 原始磁盘镜像：MBR、带 Limine + multiboot2 内核副本 + initrd 的 FAT32 启动分区，以及作为第 2 分区的 ext2 rootfs |
 | `apps.default` | 一次性 QEMU 启动脚本 |
+| `apps.boot-image` | 同一个启动脚本的镜像模式：挂接镜像，不传 `-kernel`/`-initrd`/`-append` |
 | `devShells.kernel` | Asterinas 工具链（Rust nightly + OSDK 前置依赖） |
 
 ### 运行虚拟机
@@ -199,22 +222,33 @@ NET=0 nix run                            # 不带网卡启动（也没有 ssh）
 SSH_PORT=2200 nix run                    # 转发到别的宿主端口
 TIMEOUT=300 nix run                      # N 秒后放弃
 MEM=16G SMP=4 nix run                    # 给更多资源
+nix run .#boot-image                     # 交互式，从磁盘镜像启动
+AUTO=1 nix run .#boot-image             # 同一套验收，从镜像启动
+DICTYONOS_BOOT_IMAGE=img ./scripts/run-vm.sh   # 启动已有磁盘镜像
 ```
 
 常用的环境变量：`DICTYONOS_KERNEL_ELF`、`DICTYONOS_ROOTFS`、`DICTYONOS_INITRAMFS`、
-`DICTYONOS_CONFIG`、`DICTYONOS_STATE`、`DICTYONOS_WORKDIR`、`CMDLINE`、`NET`、`MEM`、
+`DICTYONOS_CONFIG`、`DICTYONOS_STATE`、`DICTYONOS_WORKDIR`、`DICTYONOS_BOOT_IMAGE`（别名 `IMAGE`）、`CMDLINE`、`NET`、`MEM`、
 `SMP`、`CPU`、`TIMEOUT`、`QEMU_BIN`、`ENABLE_KVM`、`AUTO`、`AUTO_WAIT`、`BOOT2`、
 `STEP_WAIT`、`HALT_WAIT`、`SERIAL_LOG`、`SERIAL_LOG_BOOT2`、`SERIAL_LOG_HOST`、`SSH_KEY`、
 `SSH_PORT`、`SSH_WAIT`。
 
 调试时 `CMDLINE` 很好用：往里追加 `loglevel=info` 就能恢复 Asterinas 的逐系统调用日志。
+它只对直接启动生效；镜像模式会打印警告并忽略它，因为镜像的命令行写在 `limine.conf` 里。
+默认仍是直接启动。镜像模式下，启动脚本改为把一次性 SSH 公钥写进状态盘的
+`/root/.ssh/authorized_keys`，不再走命令行；`AUTO=1 ROLLBACK=1` 会让启动脚本选择
+`dictyonos (prevboot, rollback)` 这个 Limine 菜单项（第 2 项），而不是往宿主机命令行追加
+`dictyonos.rollback=1`。镜像模式的交互式启动里，请自己在 Limine 菜单的 5 秒超时内选中这一项。
 
 ### 两块盘
 
-`/dev/vda` 是系统镜像，以 `readonly=on` 挂上。它是内容寻址、可以共享的产物，理想情况下
-谁都不该往里写。但有一个目录绕不开：`/nix/store` 是 Lix 存放一切构建和下载结果的地方，
-一个不能写的 store 会让虚拟机退化成只读电器。所以 stage1 在那里挂了一层 overlayfs：
-`/dev/vda` 里的 store 是下层，`/var/nix-store-upper`（位于下面说的状态盘上）是上层。
+`/dev/vda` 是系统镜像，以 `readonly=on` 挂上。直接模式下它整块就是 ext2 rootfs；镜像模式下
+它是原始磁盘镜像，带一个 64 MiB 的 FAT32 启动分区（p1）和作为第 2 分区的 ext2 rootfs
+（p2），stage1 按 `root=` 指示挂设备（直接模式 `/dev/vda`，镜像模式 `/dev/vda2`）。它是
+内容寻址、可以共享的产物，理想情况下谁都不该往里写。但有一个目录绕不开：`/nix/store`
+是 Lix 存放一切构建和下载结果的地方，一个不能写的 store 会让虚拟机退化成只读电器。
+所以 stage1 在那里挂了一层 overlayfs：
+`/dev/vda` 里的 store（镜像模式下是第 2 分区）是下层，`/var/nix-store-upper`（位于下面说的状态盘上）是上层。
 虚拟机里的 `nix store add-file` 和 `nix build` 都落在上层，`/dev/vda` 上的其他东西保持
 只读。如果这层挂载失败，stage1 退回只读 bind mount，在控制台上说一声，然后照常启动。
 
@@ -408,6 +442,25 @@ Linux version 5.13.0 (dictyonos@builder) (rustc ...) #1 SMP ...
     `i_blocks is 8, should be 16` 和 `Block bitmap differences`，全都出在 overlayfs 当作上层
     的那个目录里。虚拟机里没人察觉，文件读回来也正确，而且这块盘本来就是一次性的，但
     不要对你在意的状态盘跑*会修复*的 `e2fsck`。
+15. **Limine 直接加载不了 Asterinas 构建出来的内核。** 有三处假设冲突。其一，cargo-osdk
+    把 ELF 的 `e_machine` 改成 EM_386，好让 QEMU 的 `-kernel` 多启动加载器接受它；但
+    Limine 根据 `e_machine` 判断 ELF 位数，会把 64 位内核当 32 位加载。其二，Limine 的
+    BIOS 加载器一定会提供 multiboot2 framebuffer tag，而内核如果不请求 framebuffer，它
+    就选 `0xb8000` 上的 EGA 文本缓冲区；Asterinas 的 framebuffer 组件随后在
+    `IoMem::acquire` 里 panic（`AccessDenied`），因为 `IoMem` 只覆盖低端内存顶端以上的
+    PCI MMIO。其三，内核头把 ACPI_NEW（RSDP）tag 标成必需，Limine 会以
+    `multiboot2: XSDP requested but not found` 中止启动。所以 `boot-image.nix` 打的是内核
+    ELF 的*副本*（`scripts/patch-boot-kernel.py`）：把 `e_machine` 改回 EM_X86_64，把
+    `.multiboot2_header` 换成一个 48 字节的头，请求可选的 framebuffer（`1024x768x32`），
+    并去掉 information-request 和 entry-address 两个 tag（Limine 用 `e_entry`，并且仍会
+    提供 memory map、cmdline、module 和 bootloader-name tag）。直接启动用的内核
+    derivation 一点没动；没有 ACPI tag 时 Asterinas 会像 `-kernel` 下一样退回 `ScanBios`。
+16. **Asterinas 会认错 transitional virtio-pci 设备。** 它的 `VirtioPciModernTransport::new`
+    把小于等于 `0x1040` 的设备 ID 映射成 `device_id - 0x1000`，把 transitional 到 modern
+    的偏移用反了方向：transitional 块设备 ID `0x1001` 变成 `1`（network），块驱动根本
+    绑不上，于是没有 `/dev/vda`。所以镜像以 modern-only 方式挂接（`disable-legacy=on`、
+    `disable-modern=off`），和直接启动用的是同一种设备模型；QEMU 8.2.7 和 11.1.2 里的
+    SeaBIOS 都能从它启动，Asterinas 能看到 `/dev/vda` 以及分区 `/dev/vda1` 和 `/dev/vda2`。
 
 ## 验收
 
@@ -433,14 +486,34 @@ AUTO=1 nix run
 
 一次运行会产出三份转录：`./serial.log`（第一次启动）、`./serial-boot2.log`（第二次启动）、
 `./serial.host.log`（ssh、`e2fsck`、`debugfs`），完整的一次抓取在
-[ACCEPTANCE.md](ACCEPTANCE.md)。[.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次
-push 和 pull request 上跑同一套验收，然后**在同一块状态盘上再启动一次**（`ROLLBACK=1`，
-必须从 `prevboot` 起来，转录是 `./serial-rollback.log`），并且无论成败都上传这四份转录。
+[ACCEPTANCE.md](ACCEPTANCE.md)。
+
+同一套验收也可以在自启动磁盘镜像上跑：
+
+```sh
+AUTO=1 nix run .#boot-image
+```
+
+QEMU 不会拿到 `-kernel`、`-initrd` 或 `-append`；转录从 `Limine 12.5.2 (x86-64, BIOS)` 和
+两项菜单开始，接着是 `multiboot2: Loading executable boot():/boot/kernel.elf`，stage1 会记录
+`mounted read-only system image from /dev/vda2 on /sysroot`。SSH 密钥由启动脚本写进状态盘的
+`/root/.ssh/authorized_keys`，不再从命令行传入。在同一块状态盘上跑
+`AUTO=1 ROLLBACK=1 nix run .#boot-image` 会选中 Limine 的
+`dictyonos (prevboot, rollback)` 项并交给 `prevboot`。
+
+[.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次 push 和 pull request 上构建
+`packages.bootImage`，跑直接启动验收，然后**在同一块状态盘上再启动一次**（`ROLLBACK=1`，
+必须从 `prevboot` 起来，转录是 `./serial-rollback.log`）。接着它在 `image-acceptance/` 里
+用自己的状态盘把这两次启动都从镜像重跑一遍，并且无论成败都上传两种模式的转录。
 
 发版还多一道：`./scripts/smoke-bundle.sh` 把要附在 release 上的压缩包解开、直接启动
 包里的那份产物，等 ssh 通了在客机里跑一条命令，再要求机器自己关机；
 [.github/workflows/release.yml](.github/workflows/release.yml) 在发布之前跑它，起不来的
 bundle 不会挂到 tag 上。
+
+发布产物可以按 [docs/VERIFY-RELEASE.md](docs/VERIFY-RELEASE.md) 校验：
+`sha256sum -c SHA256SUMS`，再用 `SHA256SUMS.sigstore.json` 检查 `SHA256SUMS` 的
+keyless cosign 签名，并把 `BUILD-INFO` 里的 store path 与源码 revision 和你自己重建的结果对照。
 
 ## 已知限制
 
@@ -453,10 +526,16 @@ bundle 不会挂到 tag 上。
 * **状态盘的持久化以 30 秒为周期。** Asterinas 不做后台回写（坑 11），所以 `/var` 是由
   `state-sync` 服务而不是内核提交的：虚拟机死之前最后半分钟写进去的东西会丢，包括你刚
   构建出来的 store path。
+* **可启动镜像只支持 BIOS。** 它通过 SeaBIOS 和 Limine 的 BIOS 版启动，没有 UEFI/ESP
+  入口。直接内核启动仍是默认方式，完全不需要 bootloader。
+* **镜像模式的 SSH 密钥来自状态盘。** 镜像的命令行写在 `limine.conf` 里，带不了启动脚本的
+  密钥，所以启动脚本在开机前重写 `/dev/vdb` 上的 `/root/.ssh/authorized_keys`。只用直接
+  启动用过的状态盘上没有这个文件。
 * **会修复的 `e2fsck` 会弄坏状态盘**（坑 14）。验收只跑 `e2fsck -fn`。
 * **回滚是手动的。** `dictyonos.rollback=1` 只把 `prevboot` 顶到前面启动一次，没有任何
   东西会自己发现新一代没起来，也不会让这个选择固定下来。一代如果在 s6 起来之前就坏了，
-  仍然得有人手动加上 `dictyonos.rollback=1`。
+  仍然得有人手动加上 `dictyonos.rollback=1`（直接模式），或者在 Limine 菜单里选中
+  `dictyonos (prevboot, rollback)`（镜像模式；AUTO 模式下 `ROLLBACK=1` 会替你发按键）。
 
 ## 许可与上游致谢
 
