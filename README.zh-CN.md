@@ -178,8 +178,11 @@ nix build --no-link --print-out-paths --expr 'derivation { name = "hi";
 
 | 输出 | 内容 |
 | --- | --- |
-| `packages.default` / `packages.rootfs` | ext2 根文件系统镜像 |
+| `packages.default` / `packages.rootfs` | 标准 ext2 根文件系统镜像（ssh + Lix daemon + DHCP） |
+| `packages.rootfs-minimal` | 纯串口的 ext2 镜像：没有 ssh、DHCP、Lix 和 iproute2（395 MiB，对比 596 MiB） |
+| `packages.rootfs-dev` | 标准镜像再加上 `PATH` 里的 GNU 用户态工具（bash、coreutils、grep、tar、gzip、curl） |
 | `packages.kernel` | Asterinas 内核 ELF（`asterinas-osdk-bin.elf`） |
+| `packages.system-minimal` / `packages.system-dev` | 这两个 profile 对应的 sixos configuration |
 | `packages.system` | sixos 顶层 configuration derivation |
 | `packages.initramfs` | stage-1 `initramfs.cpio.gz` |
 | `apps.default` | 一次性 QEMU 启动脚本 |
@@ -321,6 +324,20 @@ Linux version 5.13.0 (dictyonos@builder) (rustc ...) #1 SMP ...
 * **`ssh` 只认公钥。** 启动脚本生成一次性的密钥对，把公钥那一半放进内核命令行，服务把它
   写进状态盘上的 `/root/.ssh/authorized_keys`。dropbear 带 `-s` 运行，所以密码登录从结构上
   就是关的；它绑定自己发现的接口地址（坑 8），而不是通配地址。
+* **profile 是同一份组合代码派生出来的，不是复制出来的。** `default.nix` 接受
+  `profile = "minimal" | "rootfs" | "dev"`。`minimal` 去掉 ssh、DHCP、Lix 和 iproute2；
+  由于 sixos 生成的 `activate`/`nextboot` 硬编码引用 `${pkgs.nix}`，`default.nix` 把
+  `nix`/`nix-store` 换成极小的 shim，从而不把 Lix 那约 132 MiB 的闭包拖进来。系统闭包从
+  343.6 MiB 降到 210.1 MiB，镜像从 596 MiB 降到 395 MiB；`rootfs-dev` 额外把大部分本来
+  就在闭包里的 GNU 用户态工具放上 `PATH`（系统闭包 344.1 MiB，对比 343.6 MiB）。`rootfs.nix` 只在所选 profile
+  确实带有 `/etc/nix/nix.conf` 和 `/etc/iproute2` 时才建链接；没有 iproute2 时预先建一个
+  空 `/etc/iproute2` 目录，让 sixos 的 linkify 阶段继续成为空操作。
+* **服务日志会轮转且有上限。** `ssh`、`lix-daemon`、`state-sync` 通过显式的 `s6-log`
+  logger 输出到 `/var/log/<service>`，参数 `s1000000 n5 S5000000 t`：current 在约 1 MiB
+  时轮转，最多保留 5 个归档、归档总量最多 5 MiB，每行带 TAI64N 时间戳。单个服务最多
+  占约 6 MiB（三个服务共 18 MiB），状态盘是 512 MiB。logger 故意不用 `-b`，因此盘满也
+  不会阻塞服务；启动时日志目录若不可写，logger 会把输出转发到控制台（`s6-cat`），而
+  不是退出去然后被 s6 反复重启。
 * **`has-hwclock` 是开的。** Asterinas 没有 RTC，这个标签字面上不成立，但它让 sixos 装
   真正的 `hwclock` oneshot（脚本结尾是 `|| true`），而不是那套*文件驱动*的假 hwclock——
   后者会把状态 `redirfd` 到 `/etc`，在只读根上只能反复挂掉重来。

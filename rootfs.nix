@@ -8,8 +8,8 @@
 #
 #   /nix/store/<every path in the closure of the configuration>
 #   /etc/{passwd,group,hosts,services,protocols,doas.conf,profile}  -> configuration
-#   /etc/nix/nix.conf                                               -> configuration
-#   /etc/iproute2                                                   -> configuration
+#   /etc/nix/nix.conf                                               -> configuration (if present)
+#   /etc/iproute2                                                   -> configuration (if present)
 #   /etc/resolv.conf                                                -> /run (writable)
 #   /bin/sh, /usr/bin/env                       -> /run/current-system/sw/bin
 #   /root                                                           -> /var/root
@@ -44,10 +44,13 @@
   pkgs,
   configuration,
   closureInfo,
+  profile ? "rootfs",
 }:
 
 pkgs.stdenvNoCC.mkDerivation {
-  pname = "dictyonos-rootfs";
+  # Keep the standard image's derivation name unchanged; the other profiles get
+  # a suffix so their images are distinguishable next to it.
+  pname = if profile == "rootfs" then "dictyonos-rootfs" else "dictyonos-rootfs-${profile}";
   version = "1";
 
   nativeBuildInputs = [
@@ -100,10 +103,23 @@ pkgs.stdenvNoCC.mkDerivation {
     ln -sfn "$cfg" "$root/nix/var/nix/profiles/nextboot"
     ln -sfn "$cfg" "$root/nix/var/nix/profiles/prevboot"
 
-    mkdir -p "$root/etc/nix"
-    cp -f "$cfg/etc/nix/nix.conf" "$root/etc/nix/nix.conf"
+    # Optional /etc bits: the minimal profile has no Lix, so no
+    # /etc/nix/nix.conf, and no iproute2 routing tables.  Only link what the
+    # configuration actually carries.
+    if [ -e "$cfg/etc/nix/nix.conf" ]; then
+      mkdir -p "$root/etc/nix"
+      cp -f "$cfg/etc/nix/nix.conf" "$root/etc/nix/nix.conf"
+    fi
 
-    ln -sfn "$cfg/etc/iproute2" "$root/etc/iproute2"
+    if [ -e "$cfg/etc/iproute2" ]; then
+      ln -sfn "$cfg/etc/iproute2" "$root/etc/iproute2"
+    else
+      # sixos' activate calls linkify("/etc/iproute2") whenever it is missing.
+      # On a read-only root that ln -sfT would abort activation (gotcha 1), so
+      # pre-create an empty directory when the profile has no iproute2 table;
+      # the linkify condition then sees an existing /etc/iproute2 and skips it.
+      mkdir -p "$root/etc/iproute2"
+    fi
 
     # Every one of these links must resolve, or sixos' activation will try to
     # (re)create it with `ln -sfT` on a read-only filesystem.  Under `set -e` that
@@ -119,6 +135,10 @@ pkgs.stdenvNoCC.mkDerivation {
         exit 1
       fi
     done
+    if [ -e "$cfg/etc/nix/nix.conf" ] && [ ! -e "$root/etc/nix/nix.conf" ]; then
+      echo "dictyonos-rootfs: /etc/nix/nix.conf is missing -- Lix would start unconfigured" >&2
+      exit 1
+    fi
 
     # /etc/shells exists for one reason: dropbear validates the login shell
     # with getusershell(3), and when the file is missing glibc falls back to

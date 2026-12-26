@@ -204,8 +204,11 @@ nix build --no-link --print-out-paths --expr 'derivation { name = "hi";
 
 | output | what |
 | --- | --- |
-| `packages.default` / `packages.rootfs` | the ext2 root filesystem image |
+| `packages.default` / `packages.rootfs` | the standard ext2 root filesystem image (ssh + Lix daemon + DHCP) |
+| `packages.rootfs-minimal` | the serial-only ext2 image: no ssh, DHCP, Lix or iproute2 (395 MiB vs 596 MiB) |
+| `packages.rootfs-dev` | the standard image plus a GNU userland (bash, coreutils, grep, tar, gzip, curl) on `PATH` |
 | `packages.kernel` | the Asterinas kernel ELF (`asterinas-osdk-bin.elf`) |
+| `packages.system-minimal` / `packages.system-dev` | the sixos configurations behind those two profiles |
 | `packages.system` | the sixos top-level configuration derivation |
 | `packages.initramfs` | the stage-1 `initramfs.cpio.gz` |
 | `apps.default` | one-shot QEMU launcher |
@@ -378,6 +381,24 @@ closure into the image instead of a 20 MB one.
   to `/root/.ssh/authorized_keys` on the state disk. dropbear runs with
   `-s`, so password logins are off by construction, and it binds the interface
   address it discovers (gotcha 8) rather than the wildcard.
+* **Profiles are derived from one composition, not copied.** `default.nix`
+  takes `profile = "minimal" | "rootfs" | "dev"`. The `minimal` profile drops
+  ssh, DHCP, Lix and iproute2; because sixos' generated `activate`/`nextboot`
+  scripts hard-reference `${pkgs.nix}`, `default.nix` swaps `nix`/`nix-store`
+  for tiny shims so Lix's ~132 MiB closure stays out. The system closure falls
+  from 343.6 MiB to 210.1 MiB and the image from 596 MiB to 395 MiB;
+  `rootfs-dev` adds a GNU userland that is mostly already in the closure
+  (system closure 344.1 MiB instead of 343.6 MiB). `rootfs.nix` only links `/etc/nix/nix.conf` and
+  `/etc/iproute2` when the selected profile has them, and pre-creates an empty
+  `/etc/iproute2` otherwise so sixos' linkify pass stays a no-op.
+* **Service logs are rotated and bounded.** `ssh`, `lix-daemon` and
+  `state-sync` use explicit `s6-log` loggers (`s1000000 n5 S5000000 t`) under
+  `/var/log/<service>`: the current file rotates at ~1 MiB, at most 5 archives
+  and 5 MiB of archives are kept, and every line gets a TAI64N timestamp. One
+  service therefore holds at most ~6 MiB (3 services: 18 MiB) on the 512 MiB
+  state disk. Loggers deliberately run without `-b`, so a full disk cannot
+  block a service; if the log directory is not writable at startup the logger
+  forwards the stream to the console (`s6-cat`) instead of exiting in a loop.
 * **`has-hwclock` is on.** Asterinas has no RTC, so the tag is not literally
   true, but it makes sixos install its real `hwclock` oneshot (whose scripts end
   in `|| true`) instead of the *file-backed* fake one, which `redirfd`s state

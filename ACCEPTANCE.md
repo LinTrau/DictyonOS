@@ -53,13 +53,13 @@ exe; ps aux 2>/dev/null; echo DICTYONOS-OK-"04"
 PID   USER     TIME  COMMAND
     1 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
    31 root      0:00 s6-supervise s6-svscan-log
-   32 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
-   33 root      0:00 s6-supervise s6-linux-init-runleveld
-   34 root      0:00 s6-supervise s6-linux-init-shutdownd
-   35 root      0:00 s6-supervise s6-linux-init-early-getty
-   36 root      0:00 /nix/store/v9835pqvwavkylzv7a5jlvq2m0jd4ddz-busybox-1.36.1
+   32 root      0:00 s6-supervise s6-linux-init-runleveld
+   33 root      0:00 s6-supervise s6-linux-init-shutdownd
+   34 root      0:00 s6-supervise s6-linux-init-early-getty
+   35 root      0:00 /nix/store/v9835pqvwavkylzv7a5jlvq2m0jd4ddz-busybox-1.36.1
+   36 root      0:00 /nix/store/js0jfqxgrlb7bwk8lr1qa4h3cb4cd0fm-s6-linux-init-
    37 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
-   38 root      0:00 /nix/store/js0jfqxgrlb7bwk8lr1qa4h3cb4cd0fm-s6-linux-init-
+   38 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
    52 root      0:00 s6-supervise lix-daemon
    53 root      0:00 s6-supervise lix-daemon-log
    54 root      0:00 s6-supervise s6rc-fdholder
@@ -72,12 +72,12 @@ PID   USER     TIME  COMMAND
    67 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
   108 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
   109 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
-  111 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
+  110 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
   120 root      0:00 {yqqw32lw56s9plm} /nix/store/v9835pqvwavkylzv7a5jlvq2m0jd4
-  121 root      0:00 /nix/store/50gf8bygvm8cv7gw73w6w5injdrcpzhk-dropbear-2022.
-  122 root      0:04 /nix/store/23i45j5xlngp9hwwj0l9y4x9rq5j6i6r-lix-2.94.2/bin
-  152 root      0:00 /nix/store/v9835pqvwavkylzv7a5jlvq2m0jd4ddz-busybox-1.36.1
-  156 root      0:00 ps aux
+  121 root      0:04 /nix/store/23i45j5xlngp9hwwj0l9y4x9rq5j6i6r-lix-2.94.2/bin
+  122 root      0:00 /nix/store/50gf8bygvm8cv7gw73w6w5injdrcpzhk-dropbear-2022.
+  155 root      0:00 /nix/store/v9835pqvwavkylzv7a5jlvq2m0jd4ddz-busybox-1.36.1
+  159 root      0:00 ps aux
 DICTYONOS-OK-04
 /run/service/s6-linux-init-early-getty # echo ---- s6 ----; if [ -d /run/s6-rc ]
 
@@ -99,10 +99,10 @@ DICTYONOS-OK-05
 
 /service/$s; done 2>&1; echo DICTYONOS-OK-"06"
 ---- svstat ----
+up (pid 122) 37 seconds
+up (pid 110) 37 seconds
 up (pid 121) 37 seconds
 up (pid 109) 37 seconds
-up (pid 122) 37 seconds
-up (pid 111) 37 seconds
 up (pid 120) 37 seconds
 up (pid 67) 38 seconds, ready 38 seconds
 DICTYONOS-OK-06
@@ -115,22 +115,22 @@ aemon/current 2>&1; echo '== state-sync'; tail -8 /var/log/state-sync/current 2>
 &1; echo DICTYONOS-OK-"07"
 ---- svclogs ----
 == ssh
-@400000006b2f8aa229ce974c dropbear: installed the authorized key from the kernel command line
-@400000006b2f8aa22c686155 dropbear: listening on 10.0.2.15:22
-@400000006b2f8aa22f19fdf3 [121] Dec 26 02:35:57 Not backgrounding
-@400000006b2f8aa53b1eef85 [142] Dec 26 02:36:00 Child connection from 10.0.2.2:53908
-@400000006b2f8aa6044a1110 [142] Dec 26 02:36:01 Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:xZaF01c6o8MX3cmqpGitnKrX0dbhyhTzzbjjC3BqKvM from 10.0.2.2:53908
-@400000006b2f8aa6053094ca [142] Dec 26 02:36:01 Exit (root) from <10.0.2.2:53908>: Disconnect received
-@400000006b2f8aa606c58309 [144] Dec 26 02:36:01 Child connection from 10.0.2.2:53914
-@400000006b2f8aa60ce03086 [144] Dec 26 02:36:01 Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:xZaF01c6o8MX3cmqpGitnKrX0dbhyhTzzbjjC3BqKvM from 10.0.2.2:53914
-@400000006b2f8aa60e7902cb [144] Dec 26 02:36:01 Exit (root) from <10.0.2.2:53914>: Disconnect received
-@400000006b2f8aa60ed23c95 [148] Dec 26 02:36:01 Child connection from 10.0.2.2:53916
-@400000006b2f8aa60f55b33c [148] Dec 26 02:36:01 Exit before auth from <10.0.2.2:53916>: Exited normally
-@400000006b2f8aa61d6137ca [149] Dec 26 02:36:01 Child connection from 10.0.2.2:49604
-@400000006b2f8aa61da40e6e [149] Dec 26 02:36:01 Exit before auth from <10.0.2.2:49604>: Error reading: Connection reset by peer
+@400000006b2f8ea309c4c1b3 dropbear: installed the authorized key from the kernel command line
+@400000006b2f8ea30c44bd18 dropbear: listening on 10.0.2.15:22
+@400000006b2f8ea30ee5ffe3 [122] Dec 26 02:53:02 Not backgrounding
+@400000006b2f8ea72a21eb9a [145] Dec 26 02:53:06 Child connection from 10.0.2.2:53244
+@400000006b2f8ea72fc921b5 [145] Dec 26 02:53:06 Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:xZaF01c6o8MX3cmqpGitnKrX0dbhyhTzzbjjC3BqKvM from 10.0.2.2:53244
+@400000006b2f8ea7307c0025 [145] Dec 26 02:53:06 Exit (root) from <10.0.2.2:53244>: Disconnect received
+@400000006b2f8ea731f56269 [147] Dec 26 02:53:06 Child connection from 10.0.2.2:53252
+@400000006b2f8ea737c40f17 [147] Dec 26 02:53:06 Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:xZaF01c6o8MX3cmqpGitnKrX0dbhyhTzzbjjC3BqKvM from 10.0.2.2:53252
+@400000006b2f8ea7393d1ffc [147] Dec 26 02:53:06 Exit (root) from <10.0.2.2:53252>: Disconnect received
+@400000006b2f8ea739b373fa [151] Dec 26 02:53:06 Child connection from 10.0.2.2:53262
+@400000006b2f8ea739f266ef [151] Dec 26 02:53:06 Exit before auth from <10.0.2.2:53262>: Exited normally
+@400000006b2f8ea82b2f024d [152] Dec 26 02:53:07 Child connection from 10.0.2.2:53228
+@400000006b2f8ea82b77fc5a [152] Dec 26 02:53:07 Exit before auth from <10.0.2.2:53228>: Error reading: Connection reset by peer
 == lix-daemon
 == state-sync
-@400000006b2f8ac0287c89cd state-sync: committing /var
+@400000006b2f8ec107c84a66 state-sync: committing /var
 DICTYONOS-OK-07
 /run/service/s6-linux-init-early-getty # echo ---- persist ----; echo early > /v
 
@@ -154,8 +154,8 @@ DICTYONOS-OK-09
 
 ev/pts/ptmx 2>&1; ls /dev/pts 2>&1 | head -5; echo DICTYONOS-OK-"10"
 ---- ptmx ----
-lrwxrwxrwx    1 root     root             8 Dec 26 02:35 /dev/ptmx -> pts/ptmx
-crw-rw-rw-    1 root     root        5,   2 Dec 26 02:35 /dev/pts/ptmx
+lrwxrwxrwx    1 root     root             8 Dec 26 02:53 /dev/ptmx -> pts/ptmx
+crw-rw-rw-    1 root     root        5,   2 Dec 26 02:53 /dev/pts/ptmx
 ptmx
 DICTYONOS-OK-10
 /run/service/s6-linux-init-early-getty # echo ---- net ----; ip -o addr 2>/dev/n
@@ -206,7 +206,7 @@ m = ''x86_64-linux''; builder = ''/bin/sh''; args = [ ''-c'' ''echo built-in-the
 -guest > \$out'' ]; }"; echo build-exit=$?; sync -f /var; echo DICTYONOS-OK-"15"
 
 ---- build ----
-warning: error: unable to download 'https://cache.nixos.org/nix-cache-info': Resolving timed out after 5025 milliseconds (curl error code=28); retrying in 448ms ms (attempt 1/5)
+warning: error: unable to download 'https://cache.nixos.org/nix-cache-info': Resolving timed out after 5068 milliseconds (curl error code=28); retrying in 545ms ms (attempt 1/5)
 /nix/store/kfvsv78kfdskj96m3bm50v0dhnrbhkgh-dictyonos-build-test
 build-exit=0
 DICTYONOS-OK-15
@@ -237,10 +237,10 @@ cho DICTYONOS-OK-"17"
 ---- generations ----
 copy-exit=0
 next boot: /nix/store/dictyonos-generation-2
-go back : boot with dictyonos.rollback=1 (/nix/store/888p9ab08m85pm8dhwfraix1w1ws0ka8-six-system-dictyonos-unknown-nixpkgs-version)
+go back : boot with dictyonos.rollback=1 (/nix/store/p9vs3lfm46qs0cr818ypqr1f7c64gy7j-six-system-dictyonos-unknown-nixpkgs-version)
 switch-exit=0
 nextboot=/nix/store/dictyonos-generation-2
-prevboot=/nix/store/888p9ab08m85pm8dhwfraix1w1ws0ka8-six-system-dictyonos-unknown-nixpkgs-version
+prevboot=/nix/store/p9vs3lfm46qs0cr818ypqr1f7c64gy7j-six-system-dictyonos-unknown-nixpkgs-version
 DICTYONOS-OK-17
 /run/service/s6-linux-init-early-getty # echo ---- persist2 ----; echo late > /v
 
@@ -249,11 +249,11 @@ ar/persist-late; sleep 35; cat /var/persist-late; ls -l /var/persist-late /var/p
 ersist-early; tail -3 /var/log/state-sync/current; echo DICTYONOS-OK-"18"
 ---- persist2 ----
 late
--rw-r--r--    1 root     root             6 Dec 26 02:36 /var/persist-early
--rw-r--r--    1 root     root             5 Dec 26 02:37 /var/persist-late
-@400000006b2f8ac0287c89cd state-sync: committing /var
-@400000006b2f8ade29dbf4f9 state-sync: committing /var
-@400000006b2f8afc2bbe8e61 state-sync: committing /var
+-rw-r--r--    1 root     root             6 Dec 26 02:53 /var/persist-early
+-rw-r--r--    1 root     root             5 Dec 26 02:54 /var/persist-late
+@400000006b2f8ec107c84a66 state-sync: committing /var
+@400000006b2f8edf09d03922 state-sync: committing /var
+@400000006b2f8efd0b262351 state-sync: committing /var
 DICTYONOS-OK-18
 /run/service/s6-linux-init-early-getty # echo DICTYONOS-DONE; echo DICTYONOS-OK-
 
@@ -304,8 +304,8 @@ echo DICTYONOS-OK-"02"
 ---- persistence ----
 early
 late
--rw-r--r--    1 root     root             6 Dec 26 02:36 /var/persist-early
--rw-r--r--    1 root     root             5 Dec 26 02:37 /var/persist-late
+-rw-r--r--    1 root     root             6 Dec 26 02:53 /var/persist-early
+-rw-r--r--    1 root     root             5 Dec 26 02:54 /var/persist-late
 DICTYONOS-OK-02
 echo ---- host key ----; dropbearkey -y
 
@@ -313,14 +313,14 @@ echo ---- host key ----; dropbearkey -y
 
 "
 ---- host key ----
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIPep/bWL0CP2jFU5CZwXScD6drDE5j9Ifp5+4yUlN14 root@dictyonos
-Fingerprint: SHA256:PPynaIU82jtLdy2VB8vHuHBpXOo/lbET5vxWFZcUM50
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPxlD2xg4sqdXQ8iyqHINgYS87qBmSCBe2XsXrKxtcGP root@dictyonos
+Fingerprint: SHA256:bnINHjzH2Sc982SlKCyE1zS021l0eR6bBtKEIYkOMWY
 DICTYONOS-OK-03
 /run/service/s6-linux-init-early-getty # echo ---- state-sync log ----; tail -3
 
 /var/log/state-sync/current; echo DICTYONOS-OK-"04"
 ---- state-sync log ----
-@400000006b2f8b350b0ccca1 state-sync: committing /var
+@400000006b2f8f38049a000d state-sync: committing /var
 DICTYONOS-OK-04
 /run/service/s6-linux-init-early-getty # echo ---- store persistence ----; ls -l
 
@@ -344,8 +344,8 @@ nix/profiles/prevboot); ls -ld /nix/store/dictyonos-generation-2/boot/init; echo
  DICTYONOS-OK-"06"
 ---- generation ----
 nextboot=/nix/store/dictyonos-generation-2
-prevboot=/nix/store/888p9ab08m85pm8dhwfraix1w1ws0ka8-six-system-dictyonos-unknown-nixpkgs-version
-lrwxrwxrwx    1 1000     100             80 Dec 26 02:37 /nix/store/dictyonos-generation-2/boot/init -> /nix/store/m5j4gp00czqmg4qfg3msbz1j095jav75-six-s6-linux-init-unstable/boot/init
+prevboot=/nix/store/p9vs3lfm46qs0cr818ypqr1f7c64gy7j-six-system-dictyonos-unknown-nixpkgs-version
+lrwxrwxrwx    1 1000     100             80 Dec 26 02:54 /nix/store/dictyonos-generation-2/boot/init -> /nix/store/m5j4gp00czqmg4qfg3msbz1j095jav75-six-s6-linux-init-unstable/boot/init
 DICTYONOS-OK-06
 /run/service/s6-linux-init-early-getty # if [ "$(cat /var/persist-early 2>/dev/n
 
@@ -371,7 +371,7 @@ pair it took:
 
 ```text
 [dictyonos-init] dictyonos.rollback=1: prevboot before nextboot
-[dictyonos-init] handing off to /nix/store/888p9ab08m85pm8dhwfraix1w1ws0ka8-six-system-dictyonos-unknown-nixpkgs-version/boot/init (from prevboot)
+[dictyonos-init] handing off to /nix/store/p9vs3lfm46qs0cr818ypqr1f7c64gy7j-six-system-dictyonos-unknown-nixpkgs-version/boot/init (from prevboot)
 ```
 
 nextboot still named `/nix/store/dictyonos-generation-2` at that point, so the
@@ -412,13 +412,13 @@ early
 == /persist-late ==
 late
 == /log/state-sync/current ==
-@400000006b2f8ac0287c89cd state-sync: committing /var
-@400000006b2f8ade29dbf4f9 state-sync: committing /var
-@400000006b2f8afc2bbe8e61 state-sync: committing /var
+@400000006b2f8ec107c84a66 state-sync: committing /var
+@400000006b2f8edf09d03922 state-sync: committing /var
+@400000006b2f8efd0b262351 state-sync: committing /var
 == /lib/dropbear ==
-     36   40755 (2)      0      0    4096 26-Dec-2026 17:35 .
-     34   40755 (2)      0      0    4096 26-Dec-2026 17:35 ..
-     39  100600 (1)      0      0      83 26-Dec-2026 17:35 dropbear_ed25519_host_key
+     36   40755 (2)      0      0    4096 26-Dec-2026 17:53 .
+     35   40755 (2)      0      0    4096 26-Dec-2026 17:53 ..
+     39  100600 (1)      0      0      83 26-Dec-2026 17:53 dropbear_ed25519_host_key
 
 ==> boot 2: the guest powered the machine off; QEMU exited by itself with 33 (isa-debug-exit 0x10, no timeout)
 
@@ -444,16 +444,16 @@ early
 == /persist-late ==
 late
 == /log/state-sync/current ==
-@400000006b2f8b350b0ccca1 state-sync: committing /var
+@400000006b2f8f38049a000d state-sync: committing /var
 == /lib/dropbear ==
-     36   40755 (2)      0      0    4096 26-Dec-2026 17:35 .
-     34   40755 (2)      0      0    4096 26-Dec-2026 17:35 ..
-     39  100600 (1)      0      0      83 26-Dec-2026 17:35 dropbear_ed25519_host_key
+     36   40755 (2)      0      0    4096 26-Dec-2026 17:53 .
+     35   40755 (2)      0      0    4096 26-Dec-2026 17:53 ..
+     39  100600 (1)      0      0      83 26-Dec-2026 17:53 dropbear_ed25519_host_key
 
 
 == dropbear host key, as a client sees it ==
 both boots presented the same key:
-[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIPep/bWL0CP2jFU5CZwXScD6drDE5j9Ifp5+4yUlN14
+[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPxlD2xg4sqdXQ8iyqHINgYS87qBmSCBe2XsXrKxtcGP
 
 == after boot 2, read from the state disk ==
 persist-early: 'early'

@@ -84,12 +84,13 @@
         inherit (vendor) cargoConfig vendor;
       };
 
-      dictyonos = import ./default.nix {
+      mkDictyonos = profile: import ./default.nix {
         inherit system;
         nixpkgs-src = nixpkgs-sixos;
         lixPkgs = import nixpkgs-lix { inherit system; };
         sixos-src = sixos;
         infuse-src = infuse;
+        inherit profile;
         # kernelElf is deliberately NOT passed: embedding the kernel in the
         # system image would make <configuration>/boot/kernel a reference to the
         # payload, and Nix's reference scanner follows the store paths its debug
@@ -98,10 +99,21 @@
         # -kernel anyway, so the image keeps the place-holder.
       };
 
-      rootfs = import ./rootfs.nix {
-        pkgs = dictyonos.pkgs;
-        inherit (dictyonos) configuration closureInfo;
+      # The standard system is what default/rootfs/system point at; the other
+      # profiles are derived from the same composition code, not copies.
+      dictyonos = mkDictyonos "rootfs";
+      dictyonosMinimal = mkDictyonos "minimal";
+      dictyonosDev = mkDictyonos "dev";
+
+      mkRootfs = profile: d: import ./rootfs.nix {
+        pkgs = d.pkgs;
+        inherit profile;
+        inherit (d) configuration closureInfo;
       };
+
+      rootfs = mkRootfs "rootfs" dictyonos;
+      rootfsMinimal = mkRootfs "minimal" dictyonosMinimal;
+      rootfsDev = mkRootfs "dev" dictyonosDev;
 
       # One-shot launcher: bakes every artifact path in and defers to the
       # script, which still accepts the DICTYONOS_* overrides. qemu, e2fsprogs
@@ -124,11 +136,15 @@
         default = rootfs;
 
         inherit rootfs kernel;
+        rootfs-minimal = rootfsMinimal;
+        rootfs-dev = rootfsDev;
         inherit (dictyonos) initramfs;
 
         # The sixos top-level configuration derivation (what ownerboot/kexec
         # would normally have handed to the kernel).
         system = dictyonos.configuration;
+        system-minimal = dictyonosMinimal.configuration;
+        system-dev = dictyonosDev.configuration;
       };
 
       apps.${system}.default = {

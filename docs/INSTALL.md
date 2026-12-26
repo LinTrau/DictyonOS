@@ -104,6 +104,36 @@ ssh, `e2fsck` and `debugfs` evidence) and, when it runs the second boot,
 `./serial-boot2.log`. `ROLLBACK=1` boots once only, so it writes no boot-2 log.
 All of them match the `*.log` ignore rule.
 
+## Profiles: minimal, standard and dev
+
+The same `default.nix` composes three systems; only the package/service set and
+the generated `/etc` differ:
+
+| profile | outputs | what it has |
+| --- | --- | --- |
+| `minimal` | `rootfs-minimal`, `system-minimal` | serial console, busybox + s6/s6-rc, `state-sync`; no ssh, no DHCP, no Lix, no iproute2 |
+| `rootfs` (default) | `rootfs`, `system` | the standard system: ssh, Lix daemon, DHCP, iproute2 routing tables |
+| `dev` | `rootfs-dev`, `system-dev` | standard plus GNU tools (bash, coreutils, grep, tar, gzip, curl) on `PATH` |
+
+`rootfs-minimal` has no package manager: `nix`/`nix-store` are tiny shims that
+keep sixos' `activate`/`nextboot` bookkeeping working. A standard image is 596
+MiB; the minimal image is 395 MiB (system closure 210.1 MiB vs 343.6 MiB).
+`rootfs.nix` only links `/etc/nix/nix.conf` and `/etc/iproute2` when the profile
+carries them, and pre-creates an empty `/etc/iproute2` otherwise so sixos'
+activation linkify pass stays a no-op on the read-only root.
+
+`nix run` bakes in the standard rootfs, so boot another profile by pointing the
+launcher directly at its image and configuration:
+
+```sh
+MIN="$(nix build --no-link --print-out-paths .#rootfs-minimal)"
+MINSYS="$(nix build --no-link --print-out-paths .#system-minimal)"
+DICTYONOS_ROOTFS="$MIN" DICTYONOS_CONFIG="$MINSYS" NET=0 ./scripts/run-vm.sh
+```
+
+The minimal profile has no ssh or DHCP, so it comes up on the serial console
+only.
+
 ## The state disk: what persists, and what does not
 
 `/dev/vda` is a content-addressed artifact and stays read-only. Two things need
@@ -136,6 +166,17 @@ Deleting the file has the same effect. Never run a *repairing* `e2fsck` on a
 state disk (README gotcha 14): read-only checks (`e2fsck -fn`) are what the
 acceptance uses, and a repair damages the overlay's upper layer.
 
+### Logs on the state disk
+
+`ssh`, `lix-daemon` and `state-sync` write through explicit `s6-log` loggers
+to `/var/log/<service>/current` (with TAI64N timestamps). Each logger rotates
+the current file at about 1 MiB and keeps at most 5 archived files and 5 MiB
+of archives (`s1000000 n5 S5000000 t`), bounding one service to about 6 MiB
+and all three to 18 MiB of the 512 MiB state disk. They run without `-b`, so a
+full disk cannot stall the service, and if the log directory cannot be created
+at startup they fall back to forwarding the service's output to the console.
+Removing the state disk (`EPHEMERAL=1`) also clears the logs.
+
 ## Upgrading to a new generation
 
 Two different things get called "upgrading" here, and they cover different
@@ -148,7 +189,7 @@ keeps running what it booted, and only the next boot reads a recorded choice.
 * **a new generation** — `dictyonos-switch` — changes which configuration's
   `boot/init` stage 1 hands off to. That is userspace only:
   `<configuration>/boot/kernel` is a placeholder the boot path never reads
-  (`default.nix:93-102`).
+  (`default.nix:180-189`).
 
 Nothing in this repository has ever booted two genuinely different
 configurations: CI builds one image, boots it, then rolls that same image back

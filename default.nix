@@ -38,6 +38,12 @@
   kernelElf ? null,
 
   hostName ? "dictyonos",
+
+  # Which flavour of the system to build:
+  #   "minimal"  serial console only: no ssh, no DHCP, no Lix, no iproute2
+  #   "rootfs"   the standard system: ssh + Lix daemon + DHCP
+  #   "dev"      rootfs plus a GNU userland on PATH for interactive debugging
+  profile ? "rootfs",
 }:
 
 let
@@ -88,6 +94,87 @@ let
     overlays = sixosOverlays ++ [ (final: prev: { nix = lix; }) ];
   };
 
+  # ---------------- profiles ------------------------------------------
+
+  # sixos' generated bin/activate and bin/nextboot hard-code
+  # ${pkgs.nix}/bin/nix-env and ${pkgs.nix}/bin/nix-store.  The minimal
+  # profile has no package manager, and leaving Lix there would drag its
+  # ~132 MiB closure into the image just to satisfy those two call sites.
+  # Point `nix` at tiny shims instead: nix-env still records --set profile
+  # links (which is how activate records the live configuration), gc is a
+  # no-op, and the package manager itself is absent.
+  nixShim = pkgs.runCommand "dictyonos-nix-shim" { } ''
+    mkdir -p $out/bin
+    cat > $out/bin/nix-env <<'SHIM'
+    #!${pkgs.busybox}/bin/sh
+    # Minimal-profile shim: no package manager.  Handle the one operation
+    # sixos' activate/nextboot use (nix-env -p <profile> --set <path>).
+    profile=""
+    target=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -p) profile="$2"; shift 2 ;;
+        --set) target="$2"; shift 2 ;;
+        --delete-generations) shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if [ -n "$profile" ] && [ -n "$target" ]; then
+      mkdir -p "$(dirname "$profile")"
+      ln -sfn "$target" "$profile"
+    fi
+    exit 0
+    SHIM
+    cat > $out/bin/nix-store <<'SHIM'
+    #!${pkgs.busybox}/bin/sh
+    # Minimal-profile shim: garbage collection is a no-op.
+    exit 0
+    SHIM
+    chmod +x $out/bin/nix-env $out/bin/nix-store
+  '';
+
+  pkgsMinimal = pkgs.extend (_final: _prev: { nix = nixShim; });
+
+  profileSpec = {
+    minimal = {
+      hasSsh = false;
+      hasLix = false;
+      hasNetDhcp = false;
+      hasIproute2 = false;
+      extraPackages = [ ];
+    };
+    rootfs = {
+      hasSsh = true;
+      hasLix = true;
+      hasNetDhcp = true;
+      hasIproute2 = true;
+      extraPackages = [ ];
+    };
+    dev = {
+      hasSsh = true;
+      hasLix = true;
+      hasNetDhcp = true;
+      hasIproute2 = true;
+      # Most of these are already in the closure (sixos' activation and Lix pull
+      # them in).  Because buildEnv links /share too, exposing them also drags
+      # in the man pages and the curl binary: ~0.5 MiB, for a 344.1 MiB system
+      # closure instead of 343.6 MiB.
+      extraPackages = [
+        pkgs.bash
+        pkgs.coreutils
+        pkgs.curl
+        pkgs.gnugrep
+        pkgs.gnutar
+        pkgs.gzip
+      ];
+    };
+  };
+
+  profileAttrs =
+    profileSpec.${profile} or (throw "dictyonos: unknown profile '${profile}' (expected minimal, rootfs or dev)");
+
+  hostPkgs = if profile == "minimal" then pkgsMinimal else pkgs;
+
   # ---------------- kernel --------------------------------------------
 
   # Stands in for <configuration>/boot/kernel when no payload was supplied.
@@ -132,7 +219,7 @@ let
     ssl-cert-file = ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
   '';
 
-  profile = pkgs.writeText "dictyonos-profile" ''
+  shellProfile = pkgs.writeText "dictyonos-profile" ''
     export PATH=/run/current-system/sw/bin
     export EDITOR=vi
   '';
@@ -285,6 +372,43 @@ let
 
     exec ${pkgs.dropbear}/bin/dropbear "$@"
   '';
+
+  # ---------------- log rotation --------------------------------------
+
+  # sixos' add-loggers pipes every longrun's stdout into a per-service
+  # s6-log longrun at /var/log/<service>.  Its default policy (s1000000 n20 t)
+  # has no total-size cap, so this explicit policy bounds what one service can
+  # hold on the 512 MiB state disk:
+  #
+  #   s1000000   rotate current at ~1 MB (998 KB effective, 2 KB tolerance)
+  #   n5         keep at most 5 archived files
+  #   S5000000   and at most 5 MiB of archives in total
+  #   t          prepend a TAI64N timestamp to every line
+  #
+  # current (<= 1 MiB) + archives (<= 5 MiB) = at most 6 MiB per service,
+  # 18 MiB across ssh, lix-daemon and state-sync.  Deliberately no -b: a full
+  # state disk must never block the producer (ssh or the console).  s6-log
+  # reports write errors on stderr, which mkFunnel wires to stdout and thus to
+  # the console/catch-all logger.
+  logRotate = "s1000000 n5 S5000000 t";
+
+  mkLogRun = service: pkgs.writeScript "dictyonos-log-${service}" ''
+    #!${pkgs.busybox}/bin/sh
+    logdir=/var/log/${service}
+    # Probe the logdir before exec'ing s6-log.  Without a usable logdir (no
+    # /var, or a full state disk) s6-log would exit and be restarted in a loop
+    # while the service's stdout pipe has no reader.  Fall back to s6-cat --
+    # the same console logger sixos uses for uncaughtLogs -- so the service
+    # and the console/ssh entry points stay usable.
+    if ${pkgs.busybox}/bin/mkdir -p "$logdir" 2>/dev/null \
+       && ${pkgs.busybox}/bin/touch "$logdir/.write-test" 2>/dev/null; then
+      ${pkgs.busybox}/bin/rm -f "$logdir/.write-test" 2>/dev/null
+    else
+      echo "dictyonos-logger: $logdir is not writable; forwarding ${service} output to console" >&2
+      exec ${pkgs.s6-portable-utils}/bin/s6-cat
+    fi
+    exec ${pkgs.s6}/bin/s6-log ${logRotate} "$logdir"
+  '';
   # ---------------- sixos site ----------------------------------------
 
   siteDir = {
@@ -304,9 +428,23 @@ let
     subnets = { };
     overlay = [ ];
 
-    hosts.${hostName} = hostFinal: hostPrev: {
+    hosts.${hostName} = hostFinal: hostPrev:
+      let
+        # sixos' add-loggers calls passthru.logger with (spath, service) for
+        # every longrun.  Replace its unbounded default s6-log invocation with
+        # the bounded policy above, and keep the same after-dependencies the
+        # default logger uses (the state disk is mounted before it starts).
+        rotatingLogger = service: _spath: _service: hostFinal.six.mkLogger {
+          run = mkLogRun service;
+          passthru.after = [
+            hostFinal.targets.set-hostname
+            hostFinal.targets.mounts.""
+          ];
+        };
+      in
+      {
       canonical = "x86_64-linux-gnu";
-      inherit pkgs;
+      pkgs = hostPkgs;
 
       tags = hostPrev.tags // {
         dictyonos = true;
@@ -382,15 +520,17 @@ let
           pkgs.s6-rc
           pkgs.s6-portable-utils
           pkgs.doas
-          pkgs.dropbear
           dictyonos-switch
+        ] ++ lib.optionals profileAttrs.hasSsh [
+          pkgs.dropbear
+        ] ++ lib.optionals profileAttrs.hasLix [
           # Lix verifies TLS with libcurl, and the image would otherwise ship no
           # trust store at all: every https:// substitution (and any other
           # https client in the guest) fails with "unable to get local issuer
           # certificate". nix.conf points Lix straight at this bundle.
           pkgs.cacert
           lix
-        ];
+        ] ++ profileAttrs.extraPackages;
         pathsToLink = [
           "/bin"
           "/sbin"
@@ -400,10 +540,12 @@ let
       };
 
       # Extra symlinks that mkConfiguration plants inside the configuration tree.
-      extra-configuration-links = {
-        "etc/nix/nix.conf" = nixConf;
-        "etc/profile" = profile;
-      };
+      extra-configuration-links =
+        lib.optionalAttrs profileAttrs.hasLix {
+          "etc/nix/nix.conf" = nixConf;
+        } // {
+          "etc/profile" = shellProfile;
+        };
 
       # iproute2's routing-table names. sixos' activation links
       # /etc/iproute2 -> /run/current-system/etc/iproute2 on first boot, and on a
@@ -412,14 +554,15 @@ let
       # the link rootfs.nix creates valid, so the linkify pass is skipped
       # entirely. hostPrev.etc has to be carried over by hand because extension
       # sets are merged shallowly (same reason as `tags` and `boot` above).
-      etc = (hostPrev.etc or { hosts = { }; }) // {
-        iproute2.rt_tables = {
-          local = 255;
-          main = 254;
-          default = 253;
-          unspec = 0;
+      etc = (hostPrev.etc or { hosts = { }; })
+        // lib.optionalAttrs profileAttrs.hasIproute2 {
+          iproute2.rt_tables = {
+            local = 255;
+            main = 254;
+            default = 253;
+            unspec = 0;
+          };
         };
-      };
 
       doas-conf = [ "permit nopass root" ];
 
@@ -465,14 +608,6 @@ let
           "" = hostFinal.six.mkBundle { };
         };
 
-        # Best-effort DHCP; guarded so a missing or unsupported NIC cannot stall
-        # the boot.
-        net-dhcp = hostFinal.six.mkOneshot {
-          up = netScript;
-          timeout-up = 60000;
-          passthru.after = [ hostFinal.targets.mounts."" ];
-        };
-
         # Long-running services must go through mkFunnel: it is the sixos helper
         # that produces the ./run script s6-rc-compile expects, and it also wires
         # up the per-service logger.
@@ -482,21 +617,32 @@ let
         # it from boot.kernel.console), so it already supervises an "early
         # getty" on ttyS0. A second getty cannot take the controlling terminal
         # and just fails with TIOCSCTTY.
-        lix-daemon = hostFinal.six.mkFunnel {
-          run = lixDaemonRun;
-          passthru.after = [ hostFinal.targets.mounts."" ];
-        };
-
         # Periodically commit the state disk (see stateSyncRun).
         state-sync = hostFinal.six.mkFunnel {
           run = stateSyncRun;
           passthru.after = [ hostFinal.targets.mounts."" ];
+          passthru.logger = rotatingLogger "state-sync";
         };
-
+      } // lib.optionalAttrs profileAttrs.hasNetDhcp {
+        # Best-effort DHCP; guarded so a missing or unsupported NIC cannot stall
+        # the boot.
+        net-dhcp = hostFinal.six.mkOneshot {
+          up = netScript;
+          timeout-up = 60000;
+          passthru.after = [ hostFinal.targets.mounts."" ];
+        };
+      } // lib.optionalAttrs profileAttrs.hasLix {
+        lix-daemon = hostFinal.six.mkFunnel {
+          run = lixDaemonRun;
+          passthru.after = [ hostFinal.targets.mounts."" ];
+          passthru.logger = rotatingLogger "lix-daemon";
+        };
+      } // lib.optionalAttrs profileAttrs.hasSsh {
         # Remote access, so the serial console is not the only way in.
         ssh = hostFinal.six.mkFunnel {
           run = sshRun;
           passthru.after = [ hostFinal.targets.mounts."" ];
+          passthru.logger = rotatingLogger "ssh";
         };
       };
     };
@@ -528,12 +674,14 @@ in
 {
   inherit
     lib
-    pkgs
     lix
     lixPkgs
     infuse
     system
     ;
+  # The package set of the selected profile (minimal swaps `nix` for the shim).
+  pkgs = hostPkgs;
+  inherit profile profileSpec profileAttrs;
   inherit
     initramfs
     kernelPayload
