@@ -106,19 +106,23 @@ Asterinas 内核
   |  mount -t ext2 -o rw /dev/vdb -> /var        可写状态盘
   |  bind /var/nix-var 到 /nix/var               nextboot/prevboot 就住在这里
   |  overlay /nix/store：lower = vda，upper = /var/nix-store-upper
+  |  读 /var/lib/dictyonos：booted-generation、boot-attempts（boot guard）
   |  选一个 configuration：先看 prevboot（若 dictyonos.rollback=1），
-  |                       再看 nextboot，最后才是 /proc/cmdline 的 configuration=
+  |    再看 nextboot，最后才是 /proc/cmdline 的 configuration=。未确认的候选
+  |    只尝试一次；下一次启动会退回 prevboot，并把 nextboot 改指向它
+  |  把选中的 generation 记进 boot-candidate；导出 init= 和 configuration=，
+  |    让 rc.init 激活它
   |  mount --move /proc /sys /dev 进 /sysroot
   |  switch_root /sysroot <选中的>/boot/init
   v
 s6-linux-init                                    挂载 tmpfs /run，解开自己的 cpio，
-  |                                              把内核环境导出到 /run/boot
+  |                                              把内核环境（含选中的 init/configuration）导出到 /run/boot
   v
 s6-svscan                                        长期存活的 PID 1
-  |  rc.init -> <configuration>/bin/activate -> s6-rc-init + s6-rc change default
+  |  rc.init -> <选中的>/bin/activate -> s6-rc-init + s6-rc change default
   v
 s6-rc 服务：set-hostname、mounts.{proc,sys,dev.pts,dev.shm,tmp,""}、net-dhcp、
-            state-sync、lix-daemon(+log)、ssh(+log)
+            state-sync、lix-daemon(+log)、ssh(+log)、boot-confirm
   + ttyS0 上的 s6-linux-init-early-getty          交互式 root shell
 ```
 
@@ -217,6 +221,7 @@ nix build --no-link --print-out-paths --expr 'derivation { name = "hi";
 nix run                                  # 交互式串口控制台
 AUTO=1 nix run                           # 跑验收：启动两次，然后退出
 AUTO=1 BOOT2=0 nix run                   # 只跑两次启动里的第一次
+AUTO=1 GUARD=1 nix run                   # 自动回滚回归测试，直接启动
 EPHEMERAL=1 nix run                      # 先把状态盘丢掉
 NET=0 nix run                            # 不带网卡启动（也没有 ssh）
 SSH_PORT=2200 nix run                    # 转发到别的宿主端口
@@ -224,14 +229,15 @@ TIMEOUT=300 nix run                      # N 秒后放弃
 MEM=16G SMP=4 nix run                    # 给更多资源
 nix run .#boot-image                     # 交互式，从磁盘镜像启动
 AUTO=1 nix run .#boot-image             # 同一套验收，从镜像启动
+AUTO=1 GUARD=1 nix run .#boot-image     # 自动回滚回归测试，镜像启动
 DICTYONOS_BOOT_IMAGE=img ./scripts/run-vm.sh   # 启动已有磁盘镜像
 ```
 
 常用的环境变量：`DICTYONOS_KERNEL_ELF`、`DICTYONOS_ROOTFS`、`DICTYONOS_INITRAMFS`、
 `DICTYONOS_CONFIG`、`DICTYONOS_STATE`、`DICTYONOS_WORKDIR`、`DICTYONOS_BOOT_IMAGE`（别名 `IMAGE`）、`CMDLINE`、`NET`、`MEM`、
-`SMP`、`CPU`、`TIMEOUT`、`QEMU_BIN`、`ENABLE_KVM`、`AUTO`、`AUTO_WAIT`、`BOOT2`、
-`STEP_WAIT`、`HALT_WAIT`、`SERIAL_LOG`、`SERIAL_LOG_BOOT2`、`SERIAL_LOG_HOST`、`SSH_KEY`、
-`SSH_PORT`、`SSH_WAIT`。
+`SMP`、`CPU`、`TIMEOUT`、`QEMU_BIN`、`ENABLE_KVM`、`AUTO`、`AUTO_WAIT`、`BOOT2`、`GUARD`、`GUARD_FAIL_WAIT`、`GUARD_BROKEN_SETTLE`、
+`STEP_WAIT`、`HALT_WAIT`、`SERIAL_LOG`、`SERIAL_LOG_BOOT2`、`SERIAL_LOG_HOST`、`SERIAL_LOG_GUARD_SETUP`、
+`SERIAL_LOG_GUARD_BROKEN`、`SERIAL_LOG_GUARD_ROLLBACK`、`SSH_KEY`、`SSH_PORT`、`SSH_WAIT`。
 
 调试时 `CMDLINE` 很好用：往里追加 `loglevel=info` 就能恢复 Asterinas 的逐系统调用日志。
 它只对直接启动生效；镜像模式会打印警告并忽略它，因为镜像的命令行写在 `limine.conf` 里。
@@ -286,6 +292,26 @@ CMDLINE="$(cat "$CONFIG/boot/kernel-params") dictyonos.rollback=1" nix run
 只有当路径确实存在于 `/nix/store` 下时，候选才会被采用；别的镜像留下的 profile 会被
 跳过、退回命令行，而不是把启动卡死。切换不是热切换：现在什么都不会重启，虚拟机会一直
 跑着它启动时的那一代，直到下次重启。
+
+自动回滚依赖状态盘 `/var/lib/dictyonos` 里的几个文件：`booted-generation` 记录启动
+已被确认的 configuration，`boot-attempts` 统计被选中的候选 generation 已经启动了几次
+却仍未获确认，`boot-candidate` 是本次启动 stage1 选中的路径。stage1 的候选在 `nextboot`
+可用时就是 `nextboot`，否则是命令行上的 `configuration=`。`boot-confirm` 这个 oneshot
+排在 `state-sync`、`lix-daemon` 和 `ssh` 之后，配置里有 Lix 时会跑一遍 `1 + 1` 求值；
+这些服务起来后，它把选中的候选写进 `booted-generation`，并把 `boot-attempts` 归零。
+候选等于 `booted-generation` 说明它已经确认过，不会计入次数。否则这个候选只给一次
+机会：stage1 在交接前先把 `boot-attempts=1` 落盘。如果那次启动始终到不了
+`boot-confirm`，下一次启动会看到候选仍未确认、而计数已经是 1，于是退回 `prevboot`，
+打印 `boot-attempts: rolling back to prevboot`，并把 `nextboot` 改指向 `prevboot`，
+不再重试坏掉的那一代。也就是说，自动回滚发生在一次未确认尝试之后的紧接着那次启动，
+而不是失败两次之后。全新的状态盘没有 `prevboot`；如果它的第一次启动没被确认，就没有
+可退的目标，stage1 会继续重试当前候选并记录这一点。
+
+`dictyonos.rollback=1` 仍然可用，而且优先级更高：它不参考 boot guard，直接启动
+`prevboot`，随后确认 oneshot 会把 `prevboot` 记为已启动的 generation。stage1 会把
+选中路径写进 `boot-candidate`，并在 `switch_root` 前导出 `init` 和 `configuration`，
+所以 s6-linux-init 导出到 `/run/boot` 的环境会让 `rc.init` 激活选中的配置，而不是
+内核命令行里写死的那份。
 
 ### 不用 flakes
 
@@ -501,10 +527,34 @@ QEMU 不会拿到 `-kernel`、`-initrd` 或 `-append`；转录从 `Limine 12.5.2
 `AUTO=1 ROLLBACK=1 nix run .#boot-image` 会选中 Limine 的
 `dictyonos (prevboot, rollback)` 项并交给 `prevboot`。
 
+自动回滚有自己的回归测试：
+
+```sh
+AUTO=1 GUARD=1 nix run
+AUTO=1 GUARD=1 nix run .#boot-image
+```
+
+`GUARD=1` 会从全新的状态盘开始，跑三次启动。第一次启动一代好配置，在
+`boot-confirm` 之后把当前配置复制到 `/nix/store/dictyonos-broken-generation`，
+把副本的 `bin/activate` 换成在 s6-rc 启动前打印错误并以 1 退出的脚本，然后把
+`nextboot` 切到它。第二次启动必须选中坏掉的那一代，把尝试次数记为 1
+（`boot-attempts: booting unconfirmed ... (attempt 1)`），在 s6 之前失败，并且绝不
+运行 `boot-confirm`；失败出现在转录里之后，宿主机主动停掉这台机器。第三次启动
+必须看到 `boot-attempts=1`，打印 `boot-attempts: rolling back to prevboot`，把
+`nextboot` 改回好的一代，确认这一代，通过 ssh，并打印 `BOOT-GUARD-OK`。转录文件
+是 `./serial-guard-setup.log`、`./serial-guard-broken.log`、
+`./serial-guard-rollback.log` 和 `./serial.host.log`。这些名字是确定的默认值：
+设置了 `SERIAL_LOG` 时分别是 `${SERIAL_LOG%.log}-guard-setup.log`、
+`-guard-broken.log` 和 `-guard-rollback.log`，而 `SERIAL_LOG_GUARD_SETUP`、
+`SERIAL_LOG_GUARD_BROKEN`、`SERIAL_LOG_GUARD_ROLLBACK` 会直接覆盖这三个名字，
+在直接启动和镜像模式下都适用。`GUARD_FAIL_WAIT`（默认 120 秒）限制等待坏配置
+报错的时间，`GUARD_BROKEN_SETTLE`（默认 5 秒）让宿主机在停机前稍作等待。
+
 [.github/workflows/ci.yml](.github/workflows/ci.yml) 在每次 push 和 pull request 上构建
 `packages.bootImage`，跑直接启动验收，然后**在同一块状态盘上再启动一次**（`ROLLBACK=1`，
 必须从 `prevboot` 起来，转录是 `./serial-rollback.log`）。接着它在 `image-acceptance/` 里
-用自己的状态盘把这两次启动都从镜像重跑一遍，并且无论成败都上传两种模式的转录。
+用自己的状态盘把这两次启动都从镜像重跑一遍，在 `guard-direct/` 和 `guard-image/` 跑
+`GUARD=1` 回归测试，并且无论成败都上传所有模式的转录。
 
 发版还多一道：`./scripts/smoke-bundle.sh` 把要附在 release 上的压缩包解开、直接启动
 包里的那份产物，等 ssh 通了在客机里跑一条命令，再要求机器自己关机；
@@ -532,10 +582,12 @@ keyless cosign 签名，并把 `BUILD-INFO` 里的 store path 与源码 revision
   密钥，所以启动脚本在开机前重写 `/dev/vdb` 上的 `/root/.ssh/authorized_keys`。只用直接
   启动用过的状态盘上没有这个文件。
 * **会修复的 `e2fsck` 会弄坏状态盘**（坑 14）。验收只跑 `e2fsck -fn`。
-* **回滚是手动的。** `dictyonos.rollback=1` 只把 `prevboot` 顶到前面启动一次，没有任何
-  东西会自己发现新一代没起来，也不会让这个选择固定下来。一代如果在 s6 起来之前就坏了，
-  仍然得有人手动加上 `dictyonos.rollback=1`（直接模式），或者在 Limine 菜单里选中
-  `dictyonos (prevboot, rollback)`（镜像模式；AUTO 模式下 `ROLLBACK=1` 会替你发按键）。
+* **自动回滚需要一个已确认的前一代。** boot guard 以状态盘为准：全新的状态盘没有
+  `prevboot`，所以第一次启动没被确认时会继续重试而不会回落。已经跑到 `boot-confirm`
+  的 generation 会被记为已启动，所以正常 runlevel 确认之后的失败（比如某个 longrun
+  后来挂掉）不会被发现。仍然可以用 `dictyonos.rollback=1` 在直接模式下手动选择
+  `prevboot`；镜像模式下对应 Limine 的 `dictyonos (prevboot, rollback)` 项
+  （`ROLLBACK=1` 会在 AUTO 模式下替你发按键）。
 
 ## 许可与上游致谢
 

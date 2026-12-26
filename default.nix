@@ -290,6 +290,69 @@ let
     done
   '';
 
+  # User-space half of the automatic boot guard (stage1-init.sh). stage1
+  # counts a boot of an unconfirmed generation and persists the count on the
+  # state disk before handing off; this oneshot rewrites booted-generation to
+  # the configuration that actually booted and resets boot-attempts once the
+  # normal runlevel has come up. It is ordered after the services the
+  # acceptance checks (state-sync, lix-daemon, ssh), and because it is an
+  # s6-rc oneshot it never runs at all when activation fails before s6-rc
+  # starts -- a broken generation cannot confirm itself.
+  bootConfirmRun = pkgs.writeScript "dictyonos-boot-confirm" ''
+    #!${pkgs.busybox}/bin/sh
+    exec 2>&1
+    PATH=${pkgs.busybox}/bin:$PATH
+    STATE=/var/lib/dictyonos
+    mkdir -p "$STATE" || { echo "boot-confirm: cannot create $STATE"; exit 1; }
+
+    # stage1 recorded the generation it handed off to; fall back to what
+    # activate linked only when that record is missing.
+    gen="$(cat "$STATE/boot-candidate" 2>/dev/null || true)"
+    if [ -z "$gen" ]; then
+      gen="$(readlink /run/current-system 2>/dev/null || true)"
+    fi
+    case "$gen" in
+      /nix/store/*) ;;
+      *)
+        echo "boot-confirm: /run/current-system does not name a store configuration (got '$gen')"
+        exit 1
+        ;;
+    esac
+    if [ ! -e "$gen/boot/init" ] && [ ! -L "$gen/boot/init" ]; then
+      echo "boot-confirm: $gen has no boot/init"
+      exit 1
+    fi
+    if [ ! -e /run/current-system ]; then
+      echo "boot-confirm: /run/current-system does not exist; activation did not complete"
+      exit 1
+    fi
+
+    # Prove the writable store really works: the overlay's upper layer is part
+    # of what a generation has to bring up, and a failed evaluation here is a
+    # failed boot. Lix is absent from the minimal profile, so test for its
+    # binary instead of hard-coding a store path.
+    if [ -x /run/current-system/sw/bin/nix ]; then
+      out="$(/run/current-system/sw/bin/nix eval --expr '1 + 1' 2>&1)" || {
+        echo "boot-confirm: nix eval failed: $out"
+        exit 1
+      }
+      if [ "$out" != 2 ]; then
+        echo "boot-confirm: nix eval printed '$out', expected 2"
+        exit 1
+      fi
+    fi
+
+    # Persist the confirmation on the state disk. The explicit syncfs is what
+    # makes it survive a crash right after this point, instead of waiting for
+    # the 30 s state-sync timer.
+    printf '%s\n' "$gen" > "$STATE/booted-generation.tmp" || exit 1
+    mv -f "$STATE/booted-generation.tmp" "$STATE/booted-generation" || exit 1
+    printf '0\n' > "$STATE/boot-attempts.tmp" || exit 1
+    mv -f "$STATE/boot-attempts.tmp" "$STATE/boot-attempts" || exit 1
+    sync -f /var 2>/dev/null || sync 2>/dev/null || true
+    echo "boot-confirm: confirmed $gen; boot-attempts reset to 0"
+  '';
+
   # The generation switch, installed as an ordinary command. linkFarm makes it a
   # symlink into the store rather than a copy built by a stdenv derivation, so
   # what the image ships is exactly scripts/dictyonos-switch.
@@ -622,6 +685,16 @@ let
           run = stateSyncRun;
           passthru.after = [ hostFinal.targets.mounts."" ];
           passthru.logger = rotatingLogger "state-sync";
+        };
+        # Record a successful boot (see bootConfirmRun). Part of the default
+        # runlevel like every other target here; the after list orders it after
+        # the longruns that make the system useful.
+        boot-confirm = hostFinal.six.mkOneshot {
+          up = bootConfirmRun;
+          timeout-up = 120000;
+          passthru.after = [ hostFinal.targets.state-sync ]
+            ++ lib.optionals profileAttrs.hasSsh [ hostFinal.targets.ssh ]
+            ++ lib.optionals profileAttrs.hasLix [ hostFinal.targets.lix-daemon ];
         };
       } // lib.optionalAttrs profileAttrs.hasNetDhcp {
         # Best-effort DHCP; guarded so a missing or unsupported NIC cannot stall

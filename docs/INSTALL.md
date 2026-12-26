@@ -113,7 +113,13 @@ Transcripts are written next to your shell, not in the workdir. An interactive
 run writes `./serial.log`; an `AUTO=1` run adds `./serial.host.log` (host-side
 ssh, `e2fsck` and `debugfs` evidence) and, when it runs the second boot,
 `./serial-boot2.log`. `ROLLBACK=1` boots once only, so it writes no boot-2 log.
-All of them match the `*.log` ignore rule.
+`AUTO=1 GUARD=1` resets the state disk and runs three boots, writing
+`./serial-guard-setup.log`, `./serial-guard-broken.log` and
+`./serial-guard-rollback.log` next to `./serial.host.log`; they default to
+`${SERIAL_LOG%.log}-guard-{setup,broken,rollback}.log`, and
+`SERIAL_LOG_GUARD_SETUP`, `SERIAL_LOG_GUARD_BROKEN` and
+`SERIAL_LOG_GUARD_ROLLBACK` override them in both direct and image mode. All of
+them match the `*.log` ignore rule.
 
 ## Booting the self-bootable image
 
@@ -257,7 +263,8 @@ Nothing in this repository has ever booted two genuinely different
 configurations: CI builds one image, boots it, then rolls that same image back,
 and repeats both boots from the bootable image (`.github/workflows/ci.yml`); the
 "new generation" the acceptance switches to is a copy of the running closure
-(`scripts/run-vm.sh`). Treat
+(`scripts/run-vm.sh`), and so is the deliberately broken copy the boot-guard
+regression tries to boot. Treat
 the cross-image cases below as documented behaviour of stage 1, not as tested
 procedures.
 
@@ -313,12 +320,19 @@ the next boot is not a choice.
 
 Boot order, from `stage1-init.sh`: `prevboot` when the command line
 carries `dictyonos.rollback=1`, then `nextboot`, then `configuration=` from the
-command line. A candidate whose directory is really gone from the merged
-`/nix/store` is skipped with a message instead of stopping the boot — but a path
-kept in the state disk's upper layer is not gone, which is why clearing
-`nextboot` matters when what you want is the new image.
+command line; `booted-generation` and `boot-attempts` in `/var/lib/dictyonos` add
+the automatic fallback described under "Rolling back". A candidate whose
+directory is really gone from the merged `/nix/store` is skipped with a message
+instead of stopping the boot — but a path kept in the state disk's upper layer
+is not gone, which is why clearing `nextboot` matters when what you want is the
+new image.
 
 ## Rolling back
+
+There are two paths: a manual switch, which keeps working as before, and the
+automatic fallback after a boot that was never confirmed.
+
+### Manual rollback
 
 In direct mode the rollback is one kernel command line argument, and the
 launcher is what writes the command line, so you pass it through `CMDLINE`:
@@ -347,16 +361,51 @@ baked into `limine.conf`). `prevboot` is the `nextboot` that
 `dictyonos-switch` recorded last time, so exactly one step back is kept — and it
 only exists after a switch. On a fresh state disk stage 1 seeds `nextboot` from
 the image and leaves `prevboot` alone, so `ROLLBACK=1` there is a no-op that
-simply boots `nextboot`.
+simply boots `nextboot`. The manual flag takes priority over the boot guard and
+does not consult `boot-attempts`; the `boot-confirm` oneshot still runs afterwards
+and records the booted generation.
 
-The rollback is not sticky: `nextboot` is still recorded on the state disk, so
-the boot after the rolled-back one goes forward again unless you keep passing
-`dictyonos.rollback=1` or remove the profile.
+### Automatic rollback
 
-What it does not do: notice a failure. Nothing watches the machine come up and
-reverts by itself; a generation that breaks before s6 starts needs the boot
-argument typed by hand. That is a known limitation, not oversight — automatic
-reversion is future work.
+The state disk carries three small files in `/var/lib/dictyonos`:
+`booted-generation` (the configuration whose boot was confirmed),
+`boot-attempts` (how many times a selected candidate generation has been started
+without a confirmation) and `boot-candidate` (the path stage1 selected this
+boot). Stage1 selects `nextboot` when it is usable, otherwise the command-line
+`configuration=`; that path is the candidate. A `boot-confirm` oneshot runs
+after `state-sync`, `lix-daemon` and `ssh` have started (and after a
+`nix eval --expr '1 + 1'` check when the configuration carries Lix); it records
+the selected candidate from `boot-candidate` in `booted-generation` and resets
+`boot-attempts` to 0.
+
+Stage1 gives an unconfirmed candidate one attempt: it writes `boot-attempts=1`
+before handing off. If that boot never reaches the confirmation stage, the next
+boot sees `boot-attempts=1` and the candidate still different from
+`booted-generation`, logs `boot-attempts: rolling back to prevboot`, rewrites
+`nextboot` to `prevboot` and boots it; that boot then confirms and resets the
+counter. A candidate that already matches `booted-generation` is never counted,
+so an ordinary reboot after a successful boot cannot trigger a rollback.
+Automatic rollback happens on the boot after ONE unconfirmed attempt, not after
+two failed boots.
+
+A fresh state disk has no `prevboot`, so if its first boot is never confirmed
+there is nothing to fall back to and stage1 keeps retrying the candidate (with a
+log line saying so). The guard only knows what the confirmation stage reports:
+a generation that reaches `boot-confirm` and then has a service fail later is
+already recorded as booted.
+
+`AUTO=1 GUARD=1 nix run` (or `AUTO=1 GUARD=1 nix run .#boot-image`) runs the
+regression: it confirms a good generation, copies the running configuration to
+`/nix/store/dictyonos-broken-generation` with a `bin/activate` that exits 1
+before s6-rc, switches `nextboot` to it, boots it once (expecting attempt 1 and
+no confirmation), then boots again and requires the automatic fallback to
+`prevboot`, the rewrite of `nextboot`, a passing ssh check and `BOOT-GUARD-OK`.
+
+What the guard cannot do: fall back when there is no `prevboot` (a fresh state
+disk), or notice a failure after `boot-confirm` has already recorded the
+generation as booted. Both cases are listed under the known limitations in
+[README.md](../README.md); the manual `dictyonos.rollback=1` path above remains
+available.
 
 ## When it does not boot
 
@@ -368,7 +417,7 @@ The failure modes are specific, and so are the ways out.
 | image mode hangs before the kernel starts, or never shows a Limine menu | SeaBIOS did not boot from the image | launch through `nix run .#boot-image` / `DICTYONOS_BOOT_IMAGE=... ./scripts/run-vm.sh`; the image must be `/dev/vda` and attached modern-only virtio-blk |
 | `no state disk; /var will be a tmpfs` | `/dev/vdb` is absent or unreadable | the machine boots but nothing persists; check the state disk path and permissions |
 | `warning: could not mount an overlay on /nix/store; the store stays read-only` | the overlay's upper layer could not be set up | the machine boots as a read-only appliance; rebuild the state disk with `EPHEMERAL=1` |
-| the next boot does not reach s6 after a switch | the recorded generation does not start | `ROLLBACK=1 nix run`, i.e. `dictyonos.rollback=1` on the command line |
+| the next boot does not reach s6 after a switch | the recorded generation does not start | with a usable `prevboot`, the following boot falls back automatically (`boot-attempts: rolling back to prevboot`); for a one-boot manual choice run `ROLLBACK=1 nix run`, i.e. `dictyonos.rollback=1` on the command line |
 | `127.0.0.1:2222 is already in use` | another VM still holds the port | stop it, or `SSH_PORT=2200 nix run` |
 | ssh is refused, but the serial console works | dropbear is up but bound to loopback only, or the key is not the generated one | pass `-i .dictyonos-vm/id_ed25519`; in image mode the launcher rewrites `/root/.ssh/authorized_keys` on the state disk before boot, so rerun the image-mode launcher; `NET=0` skips the host-side port forward and key injection |
 | the run stops at `TIMEOUT` | the wall clock ran out — it is not a hang detector | `TIMEOUT=1800` for interactive work, `loglevel=info` in `CMDLINE` for Asterinas' per-syscall trace |
@@ -410,14 +459,16 @@ following hold:
   dropbear host key it dumped on boot 2 is byte-identical to boot 1's;
 * boot 2 reports `handing off to /nix/store/dictyonos-generation-2/boot/init
   (from nextboot)` — the state disk's profile, not the command line, chose the
-  configuration.
+  configuration;
+* both boots log `boot-confirm: confirmed ...` after ssh, `state-sync` and
+  `lix-daemon` are up, and boot 2 records `/nix/store/dictyonos-generation-2`.
 
 The `e2fsck -fn` output in `serial.host.log` is *recorded*, not asserted: per
 gotcha 14 it reports xattr and bitmap damage on every run, which is expected and
 is not a failure. [ACCEPTANCE.md](../ACCEPTANCE.md) records a full run;
 [.github/workflows/ci.yml](../.github/workflows/ci.yml) runs the same thing on
 pushes to `main` and on pull requests, plus a `ROLLBACK=1` boot that has to come
-up on `prevboot`.
+up on `prevboot` and the `GUARD=1` regression in `guard-direct/`.
 
 The same checks run against the self-bootable image:
 
@@ -430,7 +481,20 @@ It must pass the same two boots and ssh checks with no `-kernel`/`-initrd`/
 mount `/dev/vda2`. `AUTO=1 ROLLBACK=1 nix run .#boot-image` on the same state
 disk must come up on `prevboot` via Limine's second entry. CI runs both direct
 and image acceptance plus their rollbacks, with the image run in
-`image-acceptance/` so its state disk and transcripts are separate.
+`image-acceptance/` so its state disk and transcripts are separate, and runs the
+automatic-rollback regression in `guard-direct/` and `guard-image/`.
+
+Automatic rollback has a regression of its own in both modes:
+
+```sh
+AUTO=1 GUARD=1 nix run
+AUTO=1 GUARD=1 nix run .#boot-image
+```
+
+It starts from a fresh state disk and runs the three boots described under
+"Rolling back": a good boot confirms, the next boot tries the deliberately
+broken copy once without confirming, and the third falls back to `prevboot`
+automatically. CI uploads its `serial-guard-*.log` transcripts with the others.
 
 ## Deliberately not supported
 
@@ -441,8 +505,8 @@ and image acceptance plus their rollbacks, with the image run in
   inside QEMU (see README "Why not ownerboot / kexec?");
 * `aarch64`, and any platform the acceptance does not exercise;
 * multi-user, passwords, or account management;
-* hot switching, automatic rollback after a failed boot, and rescue tooling
-  beyond the shells on the serial console;
+* hot switching, automatic rollback when there is no confirmed `prevboot`, and
+  rescue tooling beyond the shells on the serial console;
 * repairing the state disk with `e2fsck` (see gotcha 14).
 
 Where the behaviour above is implemented, for when the document and the code

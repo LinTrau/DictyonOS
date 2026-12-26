@@ -158,6 +158,25 @@ jobs:
             SERIAL_LOG=serial-rollback.log SERIAL_LOG_HOST=serial-rollback.host.log \
             nix run ..#boot-image
 
+      # The boot guard: point nextboot at a deliberately broken copy of the
+      # running configuration, boot it once (boot-attempts becomes 1 and no
+      # userspace stage confirms it), then boot again and require stage1 to
+      # fall back to prevboot on its own. GUARD=1 starts from a fresh state
+      # disk in its own directory, so it does not disturb the runs above.
+      - name: Automatic rollback regression (broken nextboot falls back to prevboot)
+        run: |
+          mkdir -p guard-direct
+          cd guard-direct
+          AUTO=1 GUARD=1 MEM=6G TIMEOUT=900 STEP_WAIT=300 HALT_WAIT=900 GUARD_FAIL_WAIT=300 \
+            SERIAL_LOG=serial.log SERIAL_LOG_HOST=serial.host.log nix run ..
+
+      - name: Automatic rollback regression from the image
+        run: |
+          mkdir -p guard-image
+          cd guard-image
+          AUTO=1 GUARD=1 MEM=6G TIMEOUT=900 STEP_WAIT=300 HALT_WAIT=900 GUARD_FAIL_WAIT=300 \
+            AUTO_WAIT=60 SERIAL_LOG=serial.log SERIAL_LOG_HOST=serial.host.log nix run ..#boot-image
+
       - name: Upload the transcripts
         if: always()
         uses: actions/upload-artifact@v4
@@ -176,4 +195,12 @@ jobs:
             image-acceptance/serial-rollback.host.log
             image-acceptance/.dictyonos-vm/id_ed25519.pub
             .dictyonos-vm/id_ed25519.pub
+            guard-direct/serial.host.log
+            guard-direct/serial-guard-setup.log
+            guard-direct/serial-guard-broken.log
+            guard-direct/serial-guard-rollback.log
+            guard-image/serial.host.log
+            guard-image/serial-guard-setup.log
+            guard-image/serial-guard-broken.log
+            guard-image/serial-guard-rollback.log
           if-no-files-found: warn

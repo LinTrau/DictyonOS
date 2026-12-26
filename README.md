@@ -130,19 +130,24 @@ Asterinas kernel
   |  mount -t ext2 -o rw /dev/vdb -> /var        the writable state disk
   |  bind /var/nix-var over /nix/var             nextboot/prevboot live there
   |  overlay /nix/store: lower = vda, upper = /var/nix-store-upper
+  |  read /var/lib/dictyonos: booted-generation, boot-attempts (boot guard)
   |  pick a configuration: prevboot if dictyonos.rollback=1, then nextboot,
-  |                        then configuration= from /proc/cmdline
+  |    then configuration= from /proc/cmdline. An unconfirmed candidate gets
+  |    one attempt; the next boot falls back to prevboot and rewrites nextboot
+  |  record the chosen generation in boot-candidate; export init= and
+  |    configuration= so rc.init activates it
   |  mount --move /proc /sys /dev into /sysroot
   |  switch_root /sysroot <chosen>/boot/init
   v
 s6-linux-init                                    mounts tmpfs /run, unpacks its cpio,
-  |                                              dumps the kernel environment into /run/boot
+  |                                              dumps the kernel environment (with
+  |                                              the chosen init/configuration) into /run/boot
   v
 s6-svscan                                        long-lived PID 1
-  |  rc.init -> <configuration>/bin/activate -> s6-rc-init + s6-rc change default
+  |  rc.init -> <chosen>/bin/activate -> s6-rc-init + s6-rc change default
   v
 s6-rc services: set-hostname, mounts.{proc,sys,dev.pts,dev.shm,tmp,""}, net-dhcp,
-                state-sync, lix-daemon(+log), ssh(+log)
+                state-sync, lix-daemon(+log), ssh(+log), boot-confirm
   + s6-linux-init-early-getty on ttyS0            interactive root shell
 ```
 
@@ -248,6 +253,7 @@ nix build --no-link --print-out-paths --expr 'derivation { name = "hi";
 nix run                                  # interactive serial console
 AUTO=1 nix run                           # the acceptance: two boots, then exit
 AUTO=1 BOOT2=0 nix run                   # only the first of the two boots
+AUTO=1 GUARD=1 nix run                   # automatic-rollback regression, direct boot
 EPHEMERAL=1 nix run                      # throw the state disk away first
 NET=0 nix run                            # boot without a NIC (and without ssh)
 SSH_PORT=2200 nix run                    # forward a different host port
@@ -255,15 +261,17 @@ TIMEOUT=300 nix run                      # give up after N seconds
 MEM=16G SMP=4 nix run                    # more resources
 nix run .#boot-image                     # interactive, booted from the disk image
 AUTO=1 nix run .#boot-image             # the same acceptance, booted from the image
+AUTO=1 GUARD=1 nix run .#boot-image     # automatic-rollback regression, image boot
 DICTYONOS_BOOT_IMAGE=img ./scripts/run-vm.sh   # launch an existing disk image
 ```
 
 Useful environment variables: `DICTYONOS_KERNEL_ELF`, `DICTYONOS_ROOTFS`,
 `DICTYONOS_INITRAMFS`, `DICTYONOS_CONFIG`, `DICTYONOS_STATE`,
 `DICTYONOS_WORKDIR`, `DICTYONOS_BOOT_IMAGE` (alias `IMAGE`), `CMDLINE`, `NET`, `MEM`, `SMP`, `CPU`,
-`TIMEOUT`, `QEMU_BIN`, `ENABLE_KVM`, `AUTO`, `AUTO_WAIT`, `BOOT2`,
-`STEP_WAIT`, `HALT_WAIT`, `SERIAL_LOG`, `SERIAL_LOG_BOOT2`,
-`SERIAL_LOG_HOST`, `SSH_KEY`, `SSH_PORT`, `SSH_WAIT`.
+`TIMEOUT`, `QEMU_BIN`, `ENABLE_KVM`, `AUTO`, `AUTO_WAIT`, `BOOT2`, `GUARD`,
+`GUARD_FAIL_WAIT`, `GUARD_BROKEN_SETTLE`, `STEP_WAIT`, `HALT_WAIT`,
+`SERIAL_LOG`, `SERIAL_LOG_BOOT2`, `SERIAL_LOG_HOST`, `SERIAL_LOG_GUARD_SETUP`,
+`SERIAL_LOG_GUARD_BROKEN`, `SERIAL_LOG_GUARD_ROLLBACK`, `SSH_KEY`, `SSH_PORT`, `SSH_WAIT`.
 
 `CMDLINE` is handy for debugging: appending `loglevel=info` to it restores
 Asterinas' per-syscall trace. It applies to direct boot only; image mode prints
@@ -334,6 +342,34 @@ A candidate is used only when the path really exists under `/nix/store`, so a
 profile left behind by a different image falls through to the command line
 instead of stopping the boot. The switch is not hot: nothing restarts now, and
 the machine keeps running what it booted until it is rebooted.
+
+Automatic rollback is built on files in `/var/lib/dictyonos` on the state disk:
+`booted-generation` names the configuration whose boot was confirmed,
+`boot-attempts` counts how many times a selected candidate generation has been
+started without a confirmation, and `boot-candidate` is the path stage1
+selected for the current boot. Stage1's candidate is `nextboot` when that
+profile is usable, otherwise the `configuration=` from the command line. The
+`boot-confirm` oneshot is ordered after `state-sync`, `lix-daemon` and `ssh`,
+and evaluates `1 + 1` with Lix when the configuration carries it; once those
+have started it records the selected candidate in `booted-generation` and
+resets `boot-attempts` to 0. A candidate that matches `booted-generation` is
+already confirmed and is never counted. Otherwise the candidate gets one
+attempt: stage1 persists `boot-attempts=1` before handing off. If that boot
+never reaches `boot-confirm`, the following boot sees the still-unconfirmed
+candidate and the count, falls back to `prevboot`, logs
+`boot-attempts: rolling back to prevboot`, and rewrites `nextboot` to
+`prevboot` so the broken generation is not retried. Automatic rollback
+therefore happens on the boot after ONE unconfirmed attempt, not after two
+failed boots. A fresh state disk has no `prevboot`; if its first boot is not
+confirmed there is nothing to fall back to, so stage1 keeps retrying the
+candidate and logs that.
+
+`dictyonos.rollback=1` still works and takes priority: it boots `prevboot`
+without consulting the guard, and the confirmation oneshot then records
+`prevboot` as the booted generation. Stage1 writes the chosen path to
+`boot-candidate` and exports `init` and `configuration` before `switch_root`, so
+s6-linux-init's `/run/boot` environment dump makes `rc.init` activate the
+selected configuration rather than the one baked into the kernel command line.
 
 ### Without flakes
 
@@ -605,12 +641,40 @@ command line. `AUTO=1 ROLLBACK=1 nix run .#boot-image` on the same state disk
 selects Limine's `dictyonos (prevboot, rollback)` entry and hands off to
 `prevboot`.
 
+Automatic rollback has its own regression:
+
+```sh
+AUTO=1 GUARD=1 nix run
+AUTO=1 GUARD=1 nix run .#boot-image
+```
+
+`GUARD=1` starts with a fresh state disk and runs three boots. The first boots a
+good generation, and after `boot-confirm` copies the running configuration to
+`/nix/store/dictyonos-broken-generation` with a `bin/activate` that prints an
+error and exits 1 before s6-rc starts, then switches `nextboot` to it. The
+second boot must select the broken generation, count attempt 1 (`boot-attempts:
+booting unconfirmed ... (attempt 1)`), fail before s6 and never run
+`boot-confirm`; the host stops the machine once the failure appears in the
+transcript. The third boot must find `boot-attempts=1`, log `boot-attempts:
+rolling back to prevboot`, rewrite `nextboot` to the good generation, confirm
+that generation, pass ssh and print `BOOT-GUARD-OK`. The transcripts are
+`./serial-guard-setup.log`, `./serial-guard-broken.log`,
+`./serial-guard-rollback.log` and `./serial.host.log`. Those names are
+deterministic defaults: with `SERIAL_LOG` set they are
+`${SERIAL_LOG%.log}-guard-setup.log`, `-guard-broken.log` and
+`-guard-rollback.log`, and `SERIAL_LOG_GUARD_SETUP`, `SERIAL_LOG_GUARD_BROKEN`
+and `SERIAL_LOG_GUARD_ROLLBACK` override them directly in both direct and image
+mode. `GUARD_FAIL_WAIT` (default 120 s) bounds the wait for the broken
+generation's error and `GUARD_BROKEN_SETTLE` (default 5 s) lets the host settle
+before stopping it.
+
 [.github/workflows/ci.yml](.github/workflows/ci.yml) builds `packages.bootImage`
 and runs the direct acceptance on every push and pull request, then one more
 boot with `ROLLBACK=1` on the same state disk, which has to come up on
 `prevboot` (`./serial-rollback.log`). It then repeats both runs from the image
-in `image-acceptance/` with its own state disk, and uploads the transcripts
-from both modes either way.
+in `image-acceptance/` with its own state disk, runs the `GUARD=1` regression in
+`guard-direct/` and `guard-image/`, and uploads the transcripts from all of them
+either way.
 
 A release goes one step further: `./scripts/smoke-bundle.sh` unpacks the
 archive a release attaches, boots *that*, waits for ssh, runs a command in the
@@ -648,12 +712,14 @@ store paths and source revision with what you rebuilt.
   used only by direct boots does not have that file.
 * **A repairing `e2fsck` would damage the state disk** (gotcha 14). The
   acceptance only ever runs `e2fsck -fn`.
-* **Rolling back is manual.** `dictyonos.rollback=1` puts `prevboot` back in
-  front for one boot; nothing notices by itself that a new generation failed to
-  come up, and nothing makes the choice stick. A generation that breaks before
-  s6 starts still needs its `dictyonos.rollback=1` typed in by hand (direct
-  mode) or the `dictyonos (prevboot, rollback)` Limine entry selected (image
-  mode, or `ROLLBACK=1` which sends the keystrokes in AUTO mode).
+* **Automatic rollback needs a confirmed predecessor.** The guard works from
+  the state disk: a fresh state disk has no `prevboot`, so a first boot that is
+  not confirmed keeps retrying instead of falling back. A generation that
+  reaches `boot-confirm` is recorded as booted, so a failure after the normal
+  runlevel is confirmed (for example a longrun that dies later) is not
+  detected. `dictyonos.rollback=1` remains available to pick `prevboot` by hand
+  in direct mode, and Limine's `dictyonos (prevboot, rollback)` entry does the
+  same in image mode (`ROLLBACK=1` sends the keystrokes in AUTO mode).
 
 ## License & upstream credits
 

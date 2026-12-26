@@ -29,6 +29,7 @@
 #   ./scripts/run-vm.sh                 interactive serial console
 #   AUTO=1 ./scripts/run-vm.sh          boot, run the acceptance checks, exit
 #   AUTO=1 BOOT2=0 ./scripts/run-vm.sh  only the first of the two acceptance boots
+#   AUTO=1 GUARD=1 ./scripts/run-vm.sh  automatic-rollback regression (three boots)
 #   EPHEMERAL=1 ./scripts/run-vm.sh     start with a blank state disk
 #   NET=0 ./scripts/run-vm.sh           boot without a NIC (and without ssh)
 #   TIMEOUT=300 ./scripts/run-vm.sh     give up after N seconds
@@ -37,6 +38,14 @@
 # AUTO=1 boots the machine twice against the same state disk: the first boot runs
 # the acceptance checks and writes state, the second proves that the state (and
 # dropbear's host key) survived the reboot. See "acceptance" below.
+#
+# AUTO=1 GUARD=1 runs the automatic boot guard regression instead (see
+# "run_guard_regression" below): it boots a good generation and switches
+# nextboot to a deliberately broken copy, boots the broken generation once
+# (stage1 counts the unconfirmed attempt and the broken userspace never
+# confirms), then boots again and requires stage1 to have fallen back to
+# prevboot on its own after that ONE unconfirmed attempt. GUARD=1 always
+# starts from a fresh state disk.
 #
 # Environment (all optional):
 #   DICTYONOS_KERNEL_ELF / DICTYONOS_INITRAMFS / DICTYONOS_ROOTFS / DICTYONOS_CONFIG
@@ -54,8 +63,14 @@
 #   SERIAL_LOG / SERIAL_LOG_BOOT2 / SERIAL_LOG_HOST
 #       where the boot-1 transcript, the boot-2 transcript and the host-side
 #       evidence (ssh, e2fsck, debugfs) are written
+#   SERIAL_LOG_GUARD_SETUP / SERIAL_LOG_GUARD_BROKEN / SERIAL_LOG_GUARD_ROLLBACK
+#       the three GUARD=1 transcripts; they default to
+#       ${SERIAL_LOG%.log}-guard-setup.log, -guard-broken.log and
+#       -guard-rollback.log, and apply to both direct boot and image mode
+#       (image mode uses the same variables)
 #   MEM, SMP, CPU, QEMU_BIN, ENABLE_KVM, NET, AUTO, AUTO_WAIT, BOOT2, TIMEOUT,
-#   STEP_WAIT, HALT_WAIT, CMDLINE
+#   STEP_WAIT, HALT_WAIT, CMDLINE, GUARD, GUARD_FAIL_WAIT, GUARD_BROKEN_SETTLE,
+#   SERIAL_LOG_GUARD_SETUP, SERIAL_LOG_GUARD_BROKEN, SERIAL_LOG_GUARD_ROLLBACK
 #
 # HALT_WAIT has to cover the whole scripted sequence: the machine only goes away
 # after the acceptance steps have been typed and answered, and the host notices
@@ -96,11 +111,15 @@ fi
 MEM="${MEM:-8G}"
 SMP="${SMP:-1}"
 NET="${NET:-1}"
+GUARD="${GUARD:-0}"
 TIMEOUT="${TIMEOUT:-240}"
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
 SSH_PORT="${SSH_PORT:-2222}"
 LOG="${SERIAL_LOG:-$PWD/serial.log}"
 LOG2="${SERIAL_LOG_BOOT2:-${LOG%.log}-boot2.log}"
+GLOG_SETUP="${SERIAL_LOG_GUARD_SETUP:-${LOG%.log}-guard-setup.log}"
+GLOG_BROKEN="${SERIAL_LOG_GUARD_BROKEN:-${LOG%.log}-guard-broken.log}"
+GLOG_ROLLBACK="${SERIAL_LOG_GUARD_ROLLBACK:-${LOG%.log}-guard-rollback.log}"
 HOST_LOG="${SERIAL_LOG_HOST:-${LOG%.log}.host.log}"
 WORKDIR="${DICTYONOS_WORKDIR:-$PWD/.dictyonos-vm}"
 STATE="${DICTYONOS_STATE:-$WORKDIR/state.ext2}"
@@ -123,7 +142,9 @@ fi
 
 # ---------------------------------------------------------------- state disk
 mkdir -p "$WORKDIR"
-if [ "${EPHEMERAL:-0}" = "1" ] || [ ! -e "$STATE" ]; then
+if [ "${EPHEMERAL:-0}" = "1" ] \
+   || { [ "${AUTO:-0}" = "1" ] && [ "${GUARD:-0}" = "1" ]; } \
+   || [ ! -e "$STATE" ]; then
   echo "==> creating a 512 MiB state disk at $STATE"
   rm -f "$STATE"
   truncate -s 512M "$STATE"
@@ -335,7 +356,7 @@ verify_ssh() {
 #   the guest halts instead     no device, or a kernel without it; the CPUs spin
 #                               and only "Halting the machine" announces it
 wait_for_halt() {
-  local deadline=$((SECONDS + ${HALT_WAIT:-240}))
+  local deadline=$((SECONDS + ${2:-${HALT_WAIT:-240}}))
   while [ "$SECONDS" -lt "$deadline" ]; do
     grep -q "Halting the machine" "$1" 2>/dev/null && return 0
     kill -0 "$VM_PID" 2>/dev/null || return 0
@@ -465,6 +486,30 @@ compare_state() {
   [ "$early" = "early" ] || rc=1
   [ "$late" = "late" ] || rc=1
   return "$rc"
+}
+
+# Wait for a fixed string to appear in a transcript.
+wait_log() {
+  local log="$1" pat="$2" deadline=$((SECONDS + ${3:-120}))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    grep -qa "$pat" "$log" 2>/dev/null && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Read a file, or a symlink target, out of the state disk without mounting it.
+state_cat() {
+  LC_ALL=C debugfs -R "cat $1" "$STATE" 2>/dev/null | tr -d '\r\n'
+}
+state_link() {
+  local out
+  out="$(LC_ALL=C debugfs -R "stat $1" "$STATE" 2>/dev/null | sed -n 's/^Fast link dest: "\(.*\)"$/\1/p')"
+  if [ -n "$out" ]; then
+    printf '%s' "$out"
+  else
+    LC_ALL=C debugfs -R "cat $1" "$STATE" 2>/dev/null | tr -d '\r\n'
+  fi
 }
 
 # ------------------------------------------------------------------ acceptance
@@ -613,6 +658,193 @@ auto_rollback() {
   sleep 5
 }
 
+# --- automatic boot guard regression ---------------------------------------
+# The setup boot leaves the state disk with booted-generation confirmed, then
+# points nextboot at a copy of the running configuration whose bin/activate
+# fails before s6-rc starts. The broken boot must count the unconfirmed attempt
+# (and never confirm); the boot after it must find boot-attempts=1 and fall
+# back to prevboot on its own, without dictyonos.rollback=1.
+auto_guard_setup() {
+  sleep "${AUTO_WAIT:-30}"
+  echo ""
+  auto "echo ==== DICTYONOS BOOT-GUARD setup ===="
+  auto "i=0; while [ ! -s /var/lib/dictyonos/booted-generation ] && [ \$i -lt 60 ]; do sleep 1; i=\$((i+1)); done; echo ---- boot state ----; echo booted=\$(cat /var/lib/dictyonos/booted-generation 2>/dev/null); echo attempts=\$(cat /var/lib/dictyonos/boot-attempts 2>/dev/null); echo nextboot=\$(readlink /nix/var/nix/profiles/nextboot); echo prevboot=\$(readlink /nix/var/nix/profiles/prevboot); echo current=\$(readlink /run/current-system)"
+  auto "echo ---- broken generation ----; rm -rf /nix/store/dictyonos-broken-generation; mkdir -p /nix/store/dictyonos-broken-generation; cp -a /run/current-system/. /nix/store/dictyonos-broken-generation/; echo copy-exit=\$?; chmod u+w /nix/store/dictyonos-broken-generation/bin /nix/store/dictyonos-broken-generation/bin/activate; head -1 /nix/store/dictyonos-broken-generation/bin/activate > /tmp/activate.broken; echo 'echo dictyonos-broken-generation: activate deliberately fails >&2; exit 1' >> /tmp/activate.broken; cp /tmp/activate.broken /nix/store/dictyonos-broken-generation/bin/activate; chmod +x /nix/store/dictyonos-broken-generation/bin/activate; head -2 /nix/store/dictyonos-broken-generation/bin/activate"
+  auto "echo ---- switch to broken ----; dictyonos-switch /nix/store/dictyonos-broken-generation; echo switch-exit=\$?; echo nextboot=\$(readlink /nix/var/nix/profiles/nextboot); echo prevboot=\$(readlink /nix/var/nix/profiles/prevboot); echo booted=\$(cat /var/lib/dictyonos/booted-generation); echo attempts=\$(cat /var/lib/dictyonos/boot-attempts); sync -f /var"
+  auto "echo DICTYONOS-DONE"
+  sleep 1
+  echo "poweroff -f"
+  sleep 5
+}
+
+auto_guard_broken() {
+  # No ssh and no services here: the broken generation fails before s6-rc. Wait
+  # for its own failure message in the transcript, then stay idle; the host
+  # stops the machine once the evidence is in.
+  local deadline=$((SECONDS + ${GUARD_FAIL_WAIT:-120}))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    grep -qa "activate deliberately fails" "$CURRENT_LOG" 2>/dev/null && break
+    sleep 0.5
+  done
+  sleep "${GUARD_BROKEN_SETTLE:-5}"
+}
+
+auto_guard_rollback() {
+  sleep "${AUTO_WAIT:-30}"
+  echo ""
+  auto "echo ==== DICTYONOS BOOT-GUARD automatic rollback boot ===="
+  auto "uname -a"
+  auto "i=0; while [ \"\$(cat /var/lib/dictyonos/booted-generation 2>/dev/null)\" != \"\$(readlink /run/current-system)\" ] && [ \$i -lt 40 ]; do sleep 1; i=\$((i+1)); done; echo ---- boot state ----; echo booted=\$(cat /var/lib/dictyonos/booted-generation 2>/dev/null); echo attempts=\$(cat /var/lib/dictyonos/boot-attempts 2>/dev/null); echo nextboot=\$(readlink /nix/var/nix/profiles/nextboot); echo prevboot=\$(readlink /nix/var/nix/profiles/prevboot); echo current=\$(readlink /run/current-system)"
+  auto "if [ \"\$(cat /var/lib/dictyonos/booted-generation 2>/dev/null)\" = \"\$(readlink /run/current-system)\" ] && [ \"\$(cat /var/lib/dictyonos/boot-attempts 2>/dev/null)\" = 0 ] && [ \"\$(readlink /nix/var/nix/profiles/nextboot)\" = \"\$(readlink /run/current-system)\" ]; then echo BOOT-GUARD-\"OK\"; else echo BOOT-GUARD-\"FAILED\"; fi"
+  auto "echo DICTYONOS-DONE"
+  sleep 1
+  echo "poweroff -f"
+  sleep 5
+}
+
+run_guard_broken() {
+  local log="$1" rc=0
+  CURRENT_LOG="$log"
+  auto_guard_broken | run_qemu "$log" &
+  VM_PID=$!
+  if wait_log "$log" "activate deliberately fails" "${GUARD_FAIL_WAIT:-120}"; then
+    echo "==> guard broken boot: the broken generation failed before s6-rc, as expected" | tee -a "$HOST_LOG"
+  else
+    echo "==> guard broken boot: the broken generation never reported its failure" >&2
+    rc=1
+  fi
+  sleep 3
+  # The failed generation never reached a usable runlevel, so the host ends the
+  # machine instead of waiting for a poweroff that can never happen. Stage1
+  # already synced boot-attempts before the handoff, and timeout turns this
+  # SIGTERM into an exit status report_stop would misread, so check stop_vm
+  # itself (which also verifies the forwarded port is released).
+  if stop_vm; then
+    echo "==> guard broken boot: the host stopped the failed machine" | tee -a "$HOST_LOG"
+  else
+    echo "==> guard broken boot: the failed machine could not be stopped cleanly" >&2
+    rc=1
+  fi
+  return "$rc"
+}
+
+run_guard_regression() {
+  local fail=0 good broken=/nix/store/dictyonos-broken-generation
+
+  echo "==> boot-guard: setup boot (confirm a good generation, then switch nextboot to a broken copy)"
+  if run_boot auto_guard_setup "$GLOG_SETUP" "$WORKDIR/hostkey.scan.guard-setup" "guard setup"; then :; else
+    echo "==> boot-guard: setup boot failed" >&2
+    fail=1
+  fi
+
+  good="$(state_cat /lib/dictyonos/booted-generation)"
+  {
+    echo
+    echo "== boot-guard: state after setup =="
+    echo "booted-generation: $good"
+    echo "boot-attempts:     $(state_cat /lib/dictyonos/boot-attempts)"
+    echo "nextboot:          $(state_link /nix-var/nix/profiles/nextboot)"
+    echo "prevboot:          $(state_link /nix-var/nix/profiles/prevboot)"
+  } | tee -a "$HOST_LOG"
+
+  if [ -z "$good" ] || ! grep -q "boot-confirm: confirmed $good" "$GLOG_SETUP"; then
+    echo "==> boot-guard: the setup boot did not confirm its generation" >&2
+    fail=1
+  fi
+  if [ "$(state_cat /lib/dictyonos/boot-attempts)" != "0" ]; then
+    echo "==> boot-guard: boot-attempts is not 0 after a confirmed boot" >&2
+    fail=1
+  fi
+  if [ "$(state_link /nix-var/nix/profiles/nextboot)" != "$broken" ] \
+     || [ "$(state_link /nix-var/nix/profiles/prevboot)" != "$good" ]; then
+    echo "==> boot-guard: setup did not leave the expected nextboot/prevboot" >&2
+    fail=1
+  fi
+
+  echo "==> boot-guard: broken boot (must count attempt 1 and never confirm)"
+  run_guard_broken "$GLOG_BROKEN" || fail=1
+  {
+    echo
+    echo "== boot-guard: state after the broken boot =="
+    echo "booted-generation: $(state_cat /lib/dictyonos/booted-generation)"
+    echo "boot-attempts:     $(state_cat /lib/dictyonos/boot-attempts)"
+    echo "nextboot:          $(state_link /nix-var/nix/profiles/nextboot)"
+    echo "prevboot:          $(state_link /nix-var/nix/profiles/prevboot)"
+  } | tee -a "$HOST_LOG"
+
+  if ! grep -q "boot-attempts: booting unconfirmed $broken (attempt 1)" "$GLOG_BROKEN"; then
+    echo "==> boot-guard: the broken boot did not count attempt 1" >&2
+    fail=1
+  fi
+  if ! grep -q "handing off to $broken/boot/init (from nextboot)" "$GLOG_BROKEN"; then
+    echo "==> boot-guard: the broken boot did not select nextboot" >&2
+    fail=1
+  fi
+  if ! grep -q "activate deliberately fails" "$GLOG_BROKEN"; then
+    echo "==> boot-guard: the broken generation did not report its failure" >&2
+    fail=1
+  fi
+  if grep -q "boot-confirm: confirmed" "$GLOG_BROKEN"; then
+    echo "==> boot-guard: the broken generation confirmed itself" >&2
+    fail=1
+  fi
+  if [ "$(state_cat /lib/dictyonos/boot-attempts)" != "1" ]; then
+    echo "==> boot-guard: boot-attempts on disk is not 1 after the broken boot" >&2
+    fail=1
+  fi
+  if [ "$(state_cat /lib/dictyonos/booted-generation)" != "$good" ]; then
+    echo "==> boot-guard: the broken boot changed booted-generation" >&2
+    fail=1
+  fi
+
+  echo "==> boot-guard: second boot (must fall back to prevboot automatically)"
+  if run_boot auto_guard_rollback "$GLOG_ROLLBACK" "$WORKDIR/hostkey.scan.guard-rollback" "guard rollback"; then :; else
+    echo "==> boot-guard: automatic rollback boot failed" >&2
+    fail=1
+  fi
+  {
+    echo
+    echo "== boot-guard: state after the automatic rollback boot =="
+    echo "booted-generation: $(state_cat /lib/dictyonos/booted-generation)"
+    echo "boot-attempts:     $(state_cat /lib/dictyonos/boot-attempts)"
+    echo "nextboot:          $(state_link /nix-var/nix/profiles/nextboot)"
+    echo "prevboot:          $(state_link /nix-var/nix/profiles/prevboot)"
+  } | tee -a "$HOST_LOG"
+
+  if ! grep -q "boot-attempts: rolling back to prevboot" "$GLOG_ROLLBACK"; then
+    echo "==> boot-guard: stage1 did not log the automatic rollback" >&2
+    fail=1
+  fi
+  if ! grep -q "handing off to $good/boot/init (from prevboot)" "$GLOG_ROLLBACK"; then
+    echo "==> boot-guard: the rollback boot did not hand off to prevboot" >&2
+    fail=1
+  fi
+  if grep -q "handing off to $broken" "$GLOG_ROLLBACK"; then
+    echo "==> boot-guard: the rollback boot handed off to the broken generation" >&2
+    fail=1
+  fi
+  if ! grep -q "BOOT-GUARD-OK" "$GLOG_ROLLBACK"; then
+    echo "==> boot-guard: the rollback boot did not report BOOT-GUARD-OK" >&2
+    fail=1
+  fi
+  if grep -q "BOOT-GUARD-FAILED" "$GLOG_ROLLBACK"; then
+    echo "==> boot-guard: the rollback boot reported BOOT-GUARD-FAILED" >&2
+    fail=1
+  fi
+  if [ "$(state_cat /lib/dictyonos/boot-attempts)" != "0" ] \
+     || [ "$(state_cat /lib/dictyonos/booted-generation)" != "$good" ] \
+     || [ "$(state_link /nix-var/nix/profiles/nextboot)" != "$good" ]; then
+    echo "==> boot-guard: final state is not the confirmed rolled-back generation" >&2
+    fail=1
+  fi
+
+  if [ "$fail" = "0" ]; then
+    echo "==> boot-guard: unconfirmed nextboot booted once, then automatically rolled back to prevboot" \
+      | tee -a "$HOST_LOG"
+  fi
+  return "$fail"
+}
+
 # Run one boot: feed it the commands, verify ssh against it while it comes up,
 # then wait for the machine to go away and report how it went away.
 VM_PID=""
@@ -641,6 +873,20 @@ if [ "${AUTO:-0}" = "1" ]; then
   CURRENT_LOG=""
   VM_PID=""
   VM_STATUS=""
+
+  if [ "${GUARD:-0}" = "1" ]; then
+    if run_guard_regression; then
+      echo "==> acceptance passed"
+      echo
+      echo "==> guard setup transcript:    $GLOG_SETUP"
+      echo "==> guard broken transcript:   $GLOG_BROKEN"
+      echo "==> guard rollback transcript: $GLOG_ROLLBACK"
+      echo "==> host-side evidence:        $HOST_LOG"
+      exit 0
+    fi
+    echo "==> boot-guard regression FAILED" >&2
+    exit 1
+  fi
 
   if [ "${ROLLBACK:-0}" = "1" ]; then
     # One boot, and the only question is which configuration it chose. The state

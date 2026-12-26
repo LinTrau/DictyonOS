@@ -1,8 +1,8 @@
 # dictyonos: acceptance transcript
 
 This is the acceptance record for this tree. Everything below was captured on a
-stock, non-interactive boot: there is no manual step of any kind. Two runs were
-recorded, both on the same tree and both green:
+stock, non-interactive boot: there is no manual step of any kind. Four runs were
+recorded, all on the same tree and all green:
 
 * **Direct kernel boot**, `AUTO=1 nix run` (the default): QEMU gets the kernel
   with `-kernel`, the initramfs with `-initrd` and the ext2 rootfs as
@@ -17,6 +17,15 @@ recorded, both on the same tree and both green:
   that image as `/dev/vda2`. The same two-boot acceptance passes, and an
   `AUTO=1 ROLLBACK=1` run picks Limine's prevboot entry and comes up on
   `prevboot`.
+* **Automatic rollback (direct)**, `AUTO=1 GUARD=1 nix run`: starts from a fresh
+  state disk, confirms a good generation, switches `nextboot` to a copy whose
+  `bin/activate` deliberately fails before s6-rc, boots that broken generation
+  once (it must count attempt 1 and must not confirm), and then boots again;
+  stage1 has to fall back to `prevboot` on its own, rewrite `nextboot`, confirm
+  the good generation and pass ssh.
+* **Automatic rollback (image)**, `AUTO=1 GUARD=1 nix run .#boot-image`: the same
+  three-boot regression from the self-bootable image, with its own fresh state
+  disk.
 
 This record was captured on 26 December 2026 against the asterinas pin `2912c5390`
 and the flake.lock in this tree; the console text below is unedited apart from
@@ -42,6 +51,14 @@ AUTO=1 nix run .#boot-image
 AUTO=1 ROLLBACK=1 nix run .#boot-image
 ```
 
+The automatic-rollback regression, in both modes (each starts from a fresh state
+disk):
+
+```sh
+AUTO=1 GUARD=1 nix run
+AUTO=1 GUARD=1 nix run .#boot-image
+```
+
 Nothing is overridden. In direct mode the kernel, the initramfs, the root
 filesystem, the state disk and the kernel command line all come straight out of
 the flake. In image mode the kernel copy, the initramfs, the command line and
@@ -49,7 +66,12 @@ the root filesystem come out of `packages.bootImage`, and only the state disk
 and host-side launcher are added. The launcher types the commands below into
 the serial console itself and waits for each one to answer before typing the
 next, so the transcript is in the order it happened. The step that writes
-`/var/persist-late` deliberately sleeps 35 s in the middle.
+`/var/persist-late` deliberately sleeps 35 s in the middle. The `GUARD=1` runs
+only change the guest's own writable store: they copy the running configuration
+to `/nix/store/dictyonos-broken-generation`, replace that copy's `bin/activate`
+with a script that prints `dictyonos-broken-generation: activate deliberately
+fails` and exits 1, and then let stage1's selection logic run across two more
+boots.
 
 ## Boot 1, from the serial console
 
@@ -62,7 +84,7 @@ DICTYONOS-OK-01
 /run/service/s6-linux-init-early-getty # uname -a; echo DICTYONOS-OK-"02"
 Linux dictyonos 5.13.0 #1 SMP Thu Jan  1 00:00:00 UTC 1970 x86_64 GNU/Linux
 DICTYONOS-OK-02
-/run/service/s6-linux-init-early-getty # [    30.415] WARN  : Unimplemented syscall number: 334
+/run/service/s6-linux-init-early-getty # [    30.795] WARN  : Unimplemented syscall number: 334
 cat /proc/version 2>/dev/null; cat /pro
 
 c/1/comm 2>/dev/null; echo DICTYONOS-OK-"03"
@@ -76,32 +98,32 @@ exe; ps aux 2>/dev/null; echo DICTYONOS-OK-"04"
 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bin/s6-svscan
 PID   USER     TIME  COMMAND
     1 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
-   31 root      0:00 s6-supervise s6-svscan-log
-   32 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
-   33 root      0:00 s6-supervise s6-linux-init-runleveld
-   34 root      0:00 s6-supervise s6-linux-init-shutdownd
-   35 root      0:00 s6-supervise s6-linux-init-early-getty
-   36 root      0:00 /nix/store/v9835pqvwavkylzv7a5jlvq2m0jd4ddz-busybox-1.36.1
-   37 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
-   38 root      0:00 /nix/store/js0jfqxgrlb7bwk8lr1qa4h3cb4cd0fm-s6-linux-init-
-   52 root      0:00 s6-supervise lix-daemon
-   53 root      0:00 s6-supervise lix-daemon-log
-   54 root      0:00 s6-supervise s6rc-fdholder
-   55 root      0:00 s6-supervise s6rc-oneshot-runner
-   56 root      0:00 s6-supervise ssh
-   57 root      0:00 s6-supervise ssh-log
-   58 root      0:00 s6-supervise state-sync
-   59 root      0:00 s6-supervise state-sync-log
-   66 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
-   67 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
-  108 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
-  110 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
-  111 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
-  119 root      0:00 {yqqw32lw56s9plm} /nix/store/v9835pqvwavkylzv7a5jlvq2m0jd4
-  121 root      0:00 /nix/store/50gf8bygvm8cv7gw73w6w5injdrcpzhk-dropbear-2022.
-  122 root      0:04 /nix/store/23i45j5xlngp9hwwj0l9y4x9rq5j6i6r-lix-2.94.2/bin
-  155 root      0:00 /nix/store/v9835pqvwavkylzv7a5jlvq2m0jd4ddz-busybox-1.36.1
-  159 root      0:00 ps aux
+   40 root      0:00 s6-supervise s6-svscan-log
+   41 root      0:00 s6-supervise s6-linux-init-runleveld
+   42 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
+   43 root      0:00 s6-supervise s6-linux-init-shutdownd
+   44 root      0:00 s6-supervise s6-linux-init-early-getty
+   45 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
+   46 root      0:00 /nix/store/v9835pqvwavkylzv7a5jlvq2m0jd4ddz-busybox-1.36.1
+   47 root      0:00 /nix/store/js0jfqxgrlb7bwk8lr1qa4h3cb4cd0fm-s6-linux-init-
+   62 root      0:00 s6-supervise lix-daemon
+   63 root      0:00 s6-supervise lix-daemon-log
+   64 root      0:00 s6-supervise s6rc-fdholder
+   65 root      0:00 s6-supervise s6rc-oneshot-runner
+   66 root      0:00 s6-supervise ssh
+   67 root      0:00 s6-supervise ssh-log
+   68 root      0:00 s6-supervise state-sync
+   69 root      0:00 s6-supervise state-sync-log
+   76 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
+   77 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
+  117 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
+  120 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
+  122 root      0:00 /nix/store/fqbzpslyx0mfwmiwpn7vbdar39g756dx-s6-2.12.0.4/bi
+  129 root      0:00 {yqqw32lw56s9plm} /nix/store/v9835pqvwavkylzv7a5jlvq2m0jd4
+  131 root      0:00 /nix/store/50gf8bygvm8cv7gw73w6w5injdrcpzhk-dropbear-2022.
+  132 root      0:04 /nix/store/23i45j5xlngp9hwwj0l9y4x9rq5j6i6r-lix-2.94.2/bin
+  176 root      0:00 /nix/store/v9835pqvwavkylzv7a5jlvq2m0jd4ddz-busybox-1.36.1
+  180 root      0:00 ps aux
 DICTYONOS-OK-04
 /run/service/s6-linux-init-early-getty # echo ---- s6 ----; if [ -d /run/s6-rc ]
 
@@ -123,12 +145,12 @@ DICTYONOS-OK-05
 
 /service/$s; done 2>&1; echo DICTYONOS-OK-"06"
 ---- svstat ----
-up (pid 121) 38 seconds
-up (pid 110) 38 seconds
+up (pid 131) 38 seconds
+up (pid 120) 38 seconds
+up (pid 132) 38 seconds
 up (pid 122) 38 seconds
-up (pid 111) 38 seconds
-up (pid 119) 38 seconds
-up (pid 66) 38 seconds, ready 38 seconds
+up (pid 129) 38 seconds
+up (pid 76) 38 seconds, ready 38 seconds
 DICTYONOS-OK-06
 /run/service/s6-linux-init-early-getty # echo ---- svclogs ----; echo '== ssh';
 
@@ -139,22 +161,22 @@ aemon/current 2>&1; echo '== state-sync'; tail -8 /var/log/state-sync/current 2>
 &1; echo DICTYONOS-OK-"07"
 ---- svclogs ----
 == ssh
-@400000006b2f95300a3b5982 dropbear: installed the authorized key from the kernel command line
-@400000006b2f95300cc4271e dropbear: listening on 10.0.2.15:22
-@400000006b2f95300f6f2ba0 [121] Dec 26 03:20:59 Not backgrounding
-@400000006b2f953502d90da5 [145] Dec 26 03:21:04 Child connection from 10.0.2.2:45690
-@400000006b2f953508c3b027 [145] Dec 26 03:21:04 Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:KtJqzh5i/mhoB75Yhk6OsRAZyO0frgBDLbvXXy1J7mI from 10.0.2.2:45690
-@400000006b2f953509d7ecf7 [145] Dec 26 03:21:04 Exit (root) from <10.0.2.2:45690>: Disconnect received
-@400000006b2f95350beb405c [147] Dec 26 03:21:04 Child connection from 10.0.2.2:45704
-@400000006b2f953511e804a7 [147] Dec 26 03:21:04 Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:KtJqzh5i/mhoB75Yhk6OsRAZyO0frgBDLbvXXy1J7mI from 10.0.2.2:45704
-@400000006b2f953514c61ff3 [147] Dec 26 03:21:04 Exit (root) from <10.0.2.2:45704>: Disconnect received
-@400000006b2f953515350141 [151] Dec 26 03:21:04 Child connection from 10.0.2.2:45714
-@400000006b2f953515e50f85 [151] Dec 26 03:21:04 Exit before auth from <10.0.2.2:45714>: Exited normally
-@400000006b2f953603f0f9ab [152] Dec 26 03:21:05 Child connection from 10.0.2.2:45684
-@400000006b2f953604971150 [152] Dec 26 03:21:05 Exit before auth from <10.0.2.2:45684>: Error reading: Connection reset by peer
+@400000006b2fa2dd0f293e05 dropbear: installed the authorized key from the kernel command line
+@400000006b2fa2dd12722f78 dropbear: listening on 10.0.2.15:22
+@400000006b2fa2dd1540d9dc [131] Dec 26 04:19:20 Not backgrounding
+@400000006b2fa2e2067f0552 [166] Dec 26 04:19:25 Child connection from 10.0.2.2:46234
+@400000006b2fa2e20c071292 [166] Dec 26 04:19:25 Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:8iQ0zJbBpCCyid8TKi8SXqOt/f8Ioyc6yKywxMH1KIw from 10.0.2.2:46234
+@400000006b2fa2e20cb7d60e [166] Dec 26 04:19:25 Exit (root) from <10.0.2.2:46234>: Disconnect received
+@400000006b2fa2e20e27eefb [168] Dec 26 04:19:25 Child connection from 10.0.2.2:46242
+@400000006b2fa2e213df2c10 [168] Dec 26 04:19:25 Pubkey auth succeeded for 'root' with ssh-ed25519 key SHA256:8iQ0zJbBpCCyid8TKi8SXqOt/f8Ioyc6yKywxMH1KIw from 10.0.2.2:46242
+@400000006b2fa2e215799c5d [168] Dec 26 04:19:25 Exit (root) from <10.0.2.2:46242>: Disconnect received
+@400000006b2fa2e215de9b48 [172] Dec 26 04:19:25 Child connection from 10.0.2.2:46252
+@400000006b2fa2e216601485 [172] Dec 26 04:19:25 Exit before auth from <10.0.2.2:46252>: Exited normally
+@400000006b2fa2e307594e31 [173] Dec 26 04:19:26 Child connection from 10.0.2.2:46228
+@400000006b2fa2e307795c10 [173] Dec 26 04:19:26 Exit before auth from <10.0.2.2:46228>: Error reading: Connection reset by peer
 == lix-daemon
 == state-sync
-@400000006b2f954e08924521 state-sync: committing /var
+@400000006b2fa2fb0c97ad88 state-sync: committing /var
 DICTYONOS-OK-07
 /run/service/s6-linux-init-early-getty # echo ---- persist ----; echo early > /v
 
@@ -170,16 +192,16 @@ DICTYONOS-OK-08
 vda|vdb|nix/store|/var'; echo DICTYONOS-OK-"09"
 ---- disks ----
 /dev/vda on / type ext2 (ro,relatime)
-/dev/vdb on /nix/var type ext2 (rw,relatime)
 overlay on /nix/store type overlay (rw,relatime,lowerdir=/sysroot/nix/store,upperdir=/sysroot/var/nix-store-upper,workdir=/sysroot/var/nix-store-work,uuid=on)
+/dev/vdb on /nix/var type ext2 (rw,relatime)
 /dev/vdb on /var type ext2 (rw,relatime)
 DICTYONOS-OK-09
 /run/service/s6-linux-init-early-getty # echo ---- ptmx ----; ls -l /dev/ptmx /d
 
 ev/pts/ptmx 2>&1; ls /dev/pts 2>&1 | head -5; echo DICTYONOS-OK-"10"
 ---- ptmx ----
-lrwxrwxrwx    1 root     root             8 Dec 26 03:20 /dev/ptmx -> pts/ptmx
-crw-rw-rw-    1 root     root        5,   2 Dec 26 03:20 /dev/pts/ptmx
+lrwxrwxrwx    1 root     root             8 Dec 26 04:19 /dev/ptmx -> pts/ptmx
+crw-rw-rw-    1 root     root        5,   2 Dec 26 04:19 /dev/pts/ptmx
 ptmx
 DICTYONOS-OK-10
 /run/service/s6-linux-init-early-getty # echo ---- net ----; ip -o addr 2>/dev/n
@@ -221,7 +243,7 @@ in-the-guest > /tmp/dictyonos-store-write.txt; nix store add-file /tmp/dictyonos
 /nix/store/caardw9r23xgi40d2ymsbjr9mncb2lm1-dictyonos-store-write.txt
 add-file-exit=0
 DICTYONOS-OK-14
-/run/service/s6-linux-init-early-getty # [    54.828] WARN  : PID 188: terminating on signal SIGKILL
+/run/service/s6-linux-init-early-getty # [    55.258] WARN  : PID 209: terminating on signal SIGKILL
 echo ---- build ----; nix build --no-li
 
 nk --print-out-paths --expr "derivation { name = ''dictyonos-build-test''; syste
@@ -231,11 +253,11 @@ m = ''x86_64-linux''; builder = ''/bin/sh''; args = [ ''-c'' ''echo built-in-the
 -guest > \$out'' ]; }"; echo build-exit=$?; sync -f /var; echo DICTYONOS-OK-"15"
 
 ---- build ----
-warning: error: unable to download 'https://cache.nixos.org/nix-cache-info': Resolving timed out after 5068 milliseconds (curl error code=28); retrying in 540ms ms (attempt 1/5)
+warning: error: unable to download 'https://cache.nixos.org/nix-cache-info': Resolving timed out after 5065 milliseconds (curl error code=28); retrying in 469ms ms (attempt 1/5)
 /nix/store/kfvsv78kfdskj96m3bm50v0dhnrbhkgh-dictyonos-build-test
 build-exit=0
 DICTYONOS-OK-15
-/run/service/s6-linux-init-early-getty # [    64.735] WARN  : unsupported flags: SendFlags(MSG_NOSIGNAL)
+/run/service/s6-linux-init-early-getty # [    65.031] WARN  : unsupported flags: SendFlags(MSG_NOSIGNAL)
 echo ---- built content ----; ls -ld /n
 
 ix/store/*-dictyonos-build-test /nix/store/*-dictyonos-store-write.txt; cat /nix
@@ -263,10 +285,10 @@ cho DICTYONOS-OK-"17"
 ---- generations ----
 copy-exit=0
 next boot: /nix/store/dictyonos-generation-2
-go back : boot with dictyonos.rollback=1 (/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version)
+go back : boot with dictyonos.rollback=1 (/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version)
 switch-exit=0
 nextboot=/nix/store/dictyonos-generation-2
-prevboot=/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version
+prevboot=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
 DICTYONOS-OK-17
 /run/service/s6-linux-init-early-getty # echo ---- persist2 ----; echo late > /v
 
@@ -275,11 +297,11 @@ ar/persist-late; sleep 35; cat /var/persist-late; ls -l /var/persist-late /var/p
 ersist-early; tail -3 /var/log/state-sync/current; echo DICTYONOS-OK-"18"
 ---- persist2 ----
 late
--rw-r--r--    1 root     root             6 Dec 26 03:21 /var/persist-early
--rw-r--r--    1 root     root             5 Dec 26 03:22 /var/persist-late
-@400000006b2f954e08924521 state-sync: committing /var
-@400000006b2f956c0a6f1c29 state-sync: committing /var
-@400000006b2f958a0c16de2a state-sync: committing /var
+-rw-r--r--    1 root     root             6 Dec 26 04:20 /var/persist-early
+-rw-r--r--    1 root     root             5 Dec 26 04:20 /var/persist-late
+@400000006b2fa2fb0c97ad88 state-sync: committing /var
+@400000006b2fa3190e2b696c state-sync: committing /var
+@400000006b2fa3370f8d4fad state-sync: committing /var
 DICTYONOS-OK-18
 /run/service/s6-linux-init-early-getty # echo DICTYONOS-DONE; echo DICTYONOS-OK-
 
@@ -330,24 +352,24 @@ echo DICTYONOS-OK-"02"
 ---- persistence ----
 early
 late
--rw-r--r--    1 root     root             6 Dec 26 03:21 /var/persist-early
--rw-r--r--    1 root     root             5 Dec 26 03:22 /var/persist-late
+-rw-r--r--    1 root     root             6 Dec 26 04:20 /var/persist-early
+-rw-r--r--    1 root     root             5 Dec 26 04:20 /var/persist-late
 DICTYONOS-OK-02
-/run/service/s6-linux-init-early-getty # [    30.674] WARN  : Unimplemented syscall number: 334
+/run/service/s6-linux-init-early-getty # [    31.028] WARN  : Unimplemented syscall number: 334
 echo ---- host key ----; dropbearkey -y
 
  -f /var/lib/dropbear/dropbear_ed25519_host_key | tail -2; echo DICTYONOS-OK-"03
 
 "
 ---- host key ----
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICcsDOwHzrDIqet1ok7sA/R6IprjluDeoBIZhwfk3UtM root@dictyonos
-Fingerprint: SHA256:iGSu77GmE4DIUwT+jHjLDV7+sgUzeBEO0ovx2KWSqtg
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINNWirccShDJUSLiVZnu1S9aRK1yP+i9SMpBtsbuVNKL root@dictyonos
+Fingerprint: SHA256:XF/x6sVW9jnHTXHmQkJVYu71tpTmSxxz63j3p/S17kA
 DICTYONOS-OK-03
 /run/service/s6-linux-init-early-getty # echo ---- state-sync log ----; tail -3
 
 /var/log/state-sync/current; echo DICTYONOS-OK-"04"
 ---- state-sync log ----
-@400000006b2f95c228a1060b state-sync: committing /var
+@400000006b2fa3701d39de04 state-sync: committing /var
 DICTYONOS-OK-04
 /run/service/s6-linux-init-early-getty # echo ---- store persistence ----; ls -l
 
@@ -371,8 +393,8 @@ nix/profiles/prevboot); ls -ld /nix/store/dictyonos-generation-2/boot/init; echo
  DICTYONOS-OK-"06"
 ---- generation ----
 nextboot=/nix/store/dictyonos-generation-2
-prevboot=/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version
-lrwxrwxrwx    1 1000     100             80 Dec 26 03:22 /nix/store/dictyonos-generation-2/boot/init -> /nix/store/m5j4gp00czqmg4qfg3msbz1j095jav75-six-s6-linux-init-unstable/boot/init
+prevboot=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+lrwxrwxrwx    1 1000     100             80 Dec 26 04:20 /nix/store/dictyonos-generation-2/boot/init -> /nix/store/m5j4gp00czqmg4qfg3msbz1j095jav75-six-s6-linux-init-unstable/boot/init
 DICTYONOS-OK-06
 /run/service/s6-linux-init-early-getty # if [ "$(cat /var/persist-early 2>/dev/n
 
@@ -394,21 +416,37 @@ DICTYONOS-DONE
 Boot 2 started the generation recorded in nextboot. Going back is one word added to
 the kernel command line the configuration carries: `dictyonos.rollback=1`.
 Same launcher, same state disk, and the initramfs says which side of the profile
-pair it took:
+pair it took; the `boot-confirm` oneshot then records that generation as the one
+that booted:
 
 ```text
-[dictyonos-init] kernel cmdline: /nix/store/4bsrahqc2bd5rjk7las7mkv3f6r591ps-asterinas-kernel-0.19.0/asterinas-osdk-bin.elf root=/dev/vda rw console=ttyS0 loglevel=warn earlycon panic=1 init=/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version/boot/init configuration=/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version dictyonos.ssh_key_type=ssh-ed25519 dictyonos.ssh_key=AAAAC3NzaC1lZDI1NTE5AAAAINbExhr473t/E8DUNYGV3CbXEWR0SjNHUa/H5slNlq43 dictyonos.rollback=1
+[dictyonos-init] kernel cmdline: /nix/store/4bsrahqc2bd5rjk7las7mkv3f6r591ps-asterinas-kernel-0.19.0/asterinas-osdk-bin.elf root=/dev/vda rw console=ttyS0 loglevel=warn earlycon panic=1 init=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version/boot/init configuration=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version dictyonos.ssh_key_type=ssh-ed25519 dictyonos.ssh_key=AAAAC3NzaC1lZDI1NTE5AAAAINAeq7I2qrQoeYW9A90cla4X6nHwxc+k+gfbq7XbbWOQ dictyonos.rollback=1
+[dictyonos-init] configuration=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
 [dictyonos-init] root=/dev/vda
 [dictyonos-init] mounted read-only system image from /dev/vda on /sysroot
+[dictyonos-init] mounted writable state disk /dev/vdb on /var
+[dictyonos-init] mounted a writable overlay on /nix/store (upper layer under /var)
+[dictyonos-init] boot state: booted-generation=/nix/store/dictyonos-generation-2 boot-attempts=0
+[dictyonos-init] boot state: nextboot=/nix/store/dictyonos-generation-2 prevboot=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
 [dictyonos-init] dictyonos.rollback=1: prevboot before nextboot
-[dictyonos-init] handing off to /nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version/boot/init (from prevboot)
+[dictyonos-init] handing off to /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version/boot/init (from prevboot)
+boot-confirm: confirmed /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version; boot-attempts reset to 0
 ```
 
 nextboot still named `/nix/store/dictyonos-generation-2` at that point, so the
 machine deliberately did not start it: prevboot is the configuration the switch
-kept when it recorded the newer one. In image mode the same flag is carried by
-Limine's second menu entry instead of the host command line; see the image
-section below.
+kept when it recorded the newer one. `dictyonos.rollback=1` takes priority over
+the automatic boot guard and does not consult `boot-attempts`. In image mode the
+same flag is carried by Limine's second menu entry instead of the host command
+line; see the image section below.
+
+The host reports:
+
+```text
+==> rollback: the guest powered the machine off; QEMU exited by itself with 33 (isa-debug-exit 0x10, no timeout)
+==> rollback: the initramfs chose prevboot, the generation the last switch kept
+==> acceptance passed
+```
 
 ## The state disk, and how each boot ended, from the host
 
@@ -437,21 +475,27 @@ Pass 5: Checking group summary information
 
 state.ext2: ********** WARNING: Filesystem still has errors **********
 
-state.ext2: 191/32768 files (2.1% non-contiguous), 4405/131072 blocks
+state.ext2: 200/32768 files (2.0% non-contiguous), 4414/131072 blocks
 e2fsck exit status: 4
 == /persist-early ==
 early
 == /persist-late ==
 late
 == /log/state-sync/current ==
-@400000006b2f954e08924521 state-sync: committing /var
-@400000006b2f956c0a6f1c29 state-sync: committing /var
-@400000006b2f958a0c16de2a state-sync: committing /var
+@400000006b2fa2fb0c97ad88 state-sync: committing /var
+@400000006b2fa3190e2b696c state-sync: committing /var
+@400000006b2fa3370f8d4fad state-sync: committing /var
 == /lib/dropbear ==
-     36   40755 (2)      0      0    4096 26-Dec-2026 18:20 .
-     34   40755 (2)      0      0    4096 26-Dec-2026 18:20 ..
-     39  100600 (1)      0      0      83 26-Dec-2026 18:20 dropbear_ed25519_host_key
+     38   40755 (2)      0      0    4096 26-Dec-2026 19:19 .
+     22   40755 (2)      0      0    4096 26-Dec-2026 19:19 ..
+     42  100600 (1)      0      0      83 26-Dec-2026 19:19 dropbear_ed25519_host_key
 
+==> waiting for sshd on 127.0.0.1:2222
+==> ssh handshake succeeded; running a remote command
+Warning: Permanently added '[127.0.0.1]:2222' (ED25519) to the list of known hosts.
+Linux dictyonos 5.13.0 #1 SMP Thu Jan  1 00:00:00 UTC 1970 x86_64 GNU/Linux
+s6-svscan
+SSH-REMOTE-OK
 ==> boot 2: the guest powered the machine off; QEMU exited by itself with 33 (isa-debug-exit 0x10, no timeout)
 
 == boot2: e2fsck -fn state.ext2 ==
@@ -469,23 +513,23 @@ Pass 5: Checking group summary information
 
 state.ext2: ********** WARNING: Filesystem still has errors **********
 
-state.ext2: 194/32768 files (2.1% non-contiguous), 4407/131072 blocks
+state.ext2: 203/32768 files (2.0% non-contiguous), 4416/131072 blocks
 e2fsck exit status: 4
 == /persist-early ==
 early
 == /persist-late ==
 late
 == /log/state-sync/current ==
-@400000006b2f95c228a1060b state-sync: committing /var
+@400000006b2fa3701d39de04 state-sync: committing /var
 == /lib/dropbear ==
-     36   40755 (2)      0      0    4096 26-Dec-2026 18:20 .
-     34   40755 (2)      0      0    4096 26-Dec-2026 18:20 ..
-     39  100600 (1)      0      0      83 26-Dec-2026 18:20 dropbear_ed25519_host_key
+     38   40755 (2)      0      0    4096 26-Dec-2026 19:19 .
+     22   40755 (2)      0      0    4096 26-Dec-2026 19:19 ..
+     42  100600 (1)      0      0      83 26-Dec-2026 19:19 dropbear_ed25519_host_key
 
 
 == dropbear host key, as a client sees it ==
 both boots presented the same key:
-[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICcsDOwHzrDIqet1ok7sA/R6IprjluDeoBIZhwfk3UtM
+[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINNWirccShDJUSLiVZnu1S9aRK1yP+i9SMpBtsbuVNKL
 
 == after boot 2, read from the state disk ==
 persist-early: 'early'
@@ -505,7 +549,7 @@ and the initramfs. The image is built by `packages.bootImage` (`boot-image.nix`)
 ```text
 $ sfdisk -d dictyonos-bootable.img
 label: dos
-label-id: 0x77c5a2c6
+label-id: 0xe65efcb7
 unit: sectors
 sector-size: 512
 
@@ -539,14 +583,23 @@ ARROWS Select    ENTER Boot
 Booting automatically in 5...Booting automatically in 4...Booting automatically in 3...Booting automatically in 2...Booting automatically in 1...multiboot2: Loading executable `boot():/boot/kernel.elf`...
 multiboot2: Loading module `boot():/boot/initrd`...
 ...
-[dictyonos-init] kernel cmdline: root=/dev/vda2 rw console=ttyS0 loglevel=warn earlycon panic=1 init=/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version/boot/init configuration=/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version
-[dictyonos-init] configuration=/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version
+[dictyonos-init] kernel cmdline: root=/dev/vda2 rw console=ttyS0 loglevel=warn earlycon panic=1 init=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version/boot/init configuration=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+[dictyonos-init] configuration=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
 [dictyonos-init] root=/dev/vda2
 [dictyonos-init] mounted read-only system image from /dev/vda2 on /sysroot
 [dictyonos-init] mounted writable state disk /dev/vdb on /var
-[dictyonos-init] seeded nextboot from the system image: /nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version
+[dictyonos-init] seeded nextboot from the system image: /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
 [dictyonos-init] mounted a writable overlay on /nix/store (upper layer under /var)
-[dictyonos-init] handing off to /nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version/boot/init (from nextboot)
+[dictyonos-init] boot state: booted-generation=none boot-attempts=0
+[dictyonos-init] boot state: nextboot=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version prevboot=none
+[dictyonos-init] boot-attempts: booting unconfirmed /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version (attempt 1)
+[dictyonos-init] handing off to /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version/boot/init (from nextboot)
+```
+
+The userspace confirmation on that boot:
+
+```text
+boot-confirm: confirmed /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version; boot-attempts reset to 0
 ```
 
 The guest's own disk check on that boot shows the root mounted from partition
@@ -563,21 +616,30 @@ Boot 2 on the same state disk starts the generation recorded by `nextboot` and
 ends with the guest's own `REBOOT-PERSISTENCE-OK`:
 
 ```text
-[dictyonos-init] kernel cmdline: root=/dev/vda2 rw console=ttyS0 loglevel=warn earlycon panic=1 init=/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version/boot/init configuration=/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version
-[dictyonos-init] configuration=/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version
+[dictyonos-init] kernel cmdline: root=/dev/vda2 rw console=ttyS0 loglevel=warn earlycon panic=1 init=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version/boot/init configuration=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+[dictyonos-init] configuration=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
 [dictyonos-init] root=/dev/vda2
 [dictyonos-init] mounted read-only system image from /dev/vda2 on /sysroot
 [dictyonos-init] mounted writable state disk /dev/vdb on /var
 ln: /sysroot/nix/var/nix/profiles/nextboot: File exists
 [dictyonos-init] mounted a writable overlay on /nix/store (upper layer under /var)
+[dictyonos-init] boot state: booted-generation=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version boot-attempts=0
+[dictyonos-init] boot state: nextboot=/nix/store/dictyonos-generation-2 prevboot=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+[dictyonos-init] boot-attempts: booting unconfirmed /nix/store/dictyonos-generation-2 (attempt 1)
 [dictyonos-init] handing off to /nix/store/dictyonos-generation-2/boot/init (from nextboot)
-REBOOT-PERSISTENCE-OK
+```
+
+Its `boot-confirm` oneshot then records the generation that was selected:
+
+```text
+boot-confirm: confirmed /nix/store/dictyonos-generation-2; boot-attempts reset to 0
 ```
 
 The host side passed too, including the ssh check on both boots:
 
 ```text
-==> seeding the ssh public key into /tmp/imgtest/state.ext2:/root/.ssh/authorized_keys
+==> creating a 512 MiB state disk at /tmp/accept-final/image/.dictyonos-vm/state.ext2
+==> seeding the ssh public key into /tmp/accept-final/image/.dictyonos-vm/state.ext2:/root/.ssh/authorized_keys
 ==> dictyonos (image boot: Limine + multiboot2, no host -kernel/-initrd/-append)
 ==> waiting for sshd on 127.0.0.1:2222
 ==> ssh handshake succeeded; running a remote command
@@ -603,19 +665,133 @@ Enter once the menu text reaches the transcript. The kernel command line then
 ends in `dictyonos.rollback=1`, and the initramfs hands off to prevboot:
 
 ```text
-[dictyonos-init] kernel cmdline: root=/dev/vda2 rw console=ttyS0 loglevel=warn earlycon panic=1 init=/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version/boot/init configuration=/nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version dictyonos.rollback=1
+[dictyonos-init] kernel cmdline: root=/dev/vda2 rw console=ttyS0 loglevel=warn earlycon panic=1 init=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version/boot/init configuration=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version dictyonos.rollback=1
+[dictyonos-init] configuration=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
 [dictyonos-init] root=/dev/vda2
 [dictyonos-init] mounted read-only system image from /dev/vda2 on /sysroot
+[dictyonos-init] mounted writable state disk /dev/vdb on /var
+[dictyonos-init] mounted a writable overlay on /nix/store (upper layer under /var)
+[dictyonos-init] boot state: booted-generation=/nix/store/dictyonos-generation-2 boot-attempts=0
+[dictyonos-init] boot state: nextboot=/nix/store/dictyonos-generation-2 prevboot=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
 [dictyonos-init] dictyonos.rollback=1: prevboot before nextboot
-[dictyonos-init] handing off to /nix/store/my1w6l7jsbzm2zx5iazmicm9wsk6i1fa-six-system-dictyonos-unknown-nixpkgs-version/boot/init (from prevboot)
+[dictyonos-init] handing off to /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version/boot/init (from prevboot)
+boot-confirm: confirmed /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version; boot-attempts reset to 0
 ```
 
 and the host reports:
 
 ```text
+==> seeding the ssh public key into /tmp/accept-final/image/.dictyonos-vm/state.ext2:/root/.ssh/authorized_keys
+==> dictyonos (image boot: Limine + multiboot2, no host -kernel/-initrd/-append)
+==> waiting for sshd on 127.0.0.1:2222
+==> ssh handshake succeeded; running a remote command
 ==> rollback: the guest powered the machine off; QEMU exited by itself with 33 (isa-debug-exit 0x10, no timeout)
 ==> rollback: the initramfs chose prevboot, the generation the last switch kept
 ==> acceptance passed
+```
+
+## Automatic rollback after an unconfirmed boot
+
+The `GUARD=1` runs exercise the boot guard from both boot paths. Stage1 counts
+an unconfirmed boot in `/var/lib/dictyonos/boot-attempts`; the `boot-confirm`
+oneshot writes `booted-generation` after the normal runlevel has started; and a
+second boot after an unconfirmed attempt has to choose `prevboot`. In direct
+mode (`AUTO=1 GUARD=1 nix run`) the setup boot first confirmed its own
+configuration and then pointed `nextboot` at `/nix/store/dictyonos-broken-generation`,
+a copy of the running configuration whose `bin/activate` prints
+`dictyonos-broken-generation: activate deliberately fails` and exits 1 before
+s6-rc. The initramfs output of the three boots:
+
+Setup boot (confirmed, then switched nextboot to the broken copy):
+
+```text
+[dictyonos-init] boot state: booted-generation=none boot-attempts=0
+[dictyonos-init] boot state: nextboot=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version prevboot=none
+[dictyonos-init] boot-attempts: booting unconfirmed /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version (attempt 1)
+[dictyonos-init] handing off to /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version/boot/init (from nextboot)
+boot-confirm: confirmed /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version; boot-attempts reset to 0
+```
+
+The broken boot (attempt 1, no confirmation):
+
+```text
+[dictyonos-init] boot state: booted-generation=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version boot-attempts=0
+[dictyonos-init] boot state: nextboot=/nix/store/dictyonos-broken-generation prevboot=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+[dictyonos-init] boot-attempts: booting unconfirmed /nix/store/dictyonos-broken-generation (attempt 1)
+[dictyonos-init] handing off to /nix/store/dictyonos-broken-generation/boot/init (from nextboot)
+dictyonos-broken-generation: activate deliberately fails
+```
+
+The next boot (boot-attempts=1, automatic fallback to prevboot):
+
+```text
+[dictyonos-init] boot state: booted-generation=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version boot-attempts=1
+[dictyonos-init] boot state: nextboot=/nix/store/dictyonos-broken-generation prevboot=/nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+[dictyonos-init] boot-attempts: rolling back to prevboot (previous boot of /nix/store/dictyonos-broken-generation was not confirmed)
+[dictyonos-init] boot-attempts: nextboot now points at /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+[dictyonos-init] handing off to /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version/boot/init (from prevboot)
+boot-confirm: confirmed /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version; boot-attempts reset to 0
+```
+
+The host side asserts the logs and reads the state disk with debugfs after each
+boot:
+
+```text
+==> guard setup: the guest powered the machine off; QEMU exited by itself with 33 (isa-debug-exit 0x10, no timeout)
+
+== boot-guard: state after setup ==
+booted-generation: /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+boot-attempts:     0
+nextboot:          /nix/store/dictyonos-broken-generation
+prevboot:          /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+==> guard broken boot: the broken generation failed before s6-rc, as expected
+==> guard broken boot: the host stopped the failed machine
+
+== boot-guard: state after the broken boot ==
+booted-generation: /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+boot-attempts:     1
+nextboot:          /nix/store/dictyonos-broken-generation
+prevboot:          /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+==> waiting for sshd on 127.0.0.1:2222
+==> ssh handshake succeeded; running a remote command
+Warning: Permanently added '[127.0.0.1]:2222' (ED25519) to the list of known hosts.
+Linux dictyonos 5.13.0 #1 SMP Thu Jan  1 00:00:00 UTC 1970 x86_64 GNU/Linux
+s6-svscan
+SSH-REMOTE-OK
+==> guard rollback: the guest powered the machine off; QEMU exited by itself with 33 (isa-debug-exit 0x10, no timeout)
+
+== boot-guard: state after the automatic rollback boot ==
+booted-generation: /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+boot-attempts:     0
+nextboot:          /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+prevboot:          /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+==> boot-guard: unconfirmed nextboot booted once, then automatically rolled back to prevboot
+```
+
+The image-mode run (`AUTO=1 GUARD=1 nix run .#boot-image`) starts from its own
+fresh state disk and produces the same three-boot result; its host log records:
+
+```text
+==> guard setup: the guest powered the machine off; QEMU exited by itself with 33 (isa-debug-exit 0x10, no timeout)
+== boot-guard: state after setup ==
+booted-generation: /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+boot-attempts:     0
+nextboot:          /nix/store/dictyonos-broken-generation
+prevboot:          /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+==> guard broken boot: the broken generation failed before s6-rc, as expected
+==> guard broken boot: the host stopped the failed machine
+== boot-guard: state after the broken boot ==
+booted-generation: /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+boot-attempts:     1
+nextboot:          /nix/store/dictyonos-broken-generation
+prevboot:          /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+==> guard rollback: the guest powered the machine off; QEMU exited by itself with 33 (isa-debug-exit 0x10, no timeout)
+== boot-guard: state after the automatic rollback boot ==
+booted-generation: /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+boot-attempts:     0
+nextboot:          /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+prevboot:          /nix/store/kah3s6rwm6y8x49cxp5jwqqrvzykrqlj-six-system-dictyonos-unknown-nixpkgs-version
+==> boot-guard: unconfirmed nextboot booted once, then automatically rolled back to prevboot
 ```
 
 ## What this demonstrates
@@ -638,13 +814,15 @@ and the host reports:
 | Lix runs, and the guest can build | `nix eval --expr '1 + 1'` prints 2, `nix store add-file` adds an object to the store, and a real `nix build` produces /nix/store/...-dictyonos-build-test |
 | what the guest built survives a reboot | boot 2 finds the added file and the built path again, with the same contents |
 | poweroff is a real poweroff | both boots end with `poweroff -f`, and QEMU exits by itself with status 33 (`isa-debug-exit 0x10`): no TIMEOUT, no halted-CPU machine to kill |
-| a generation can be selected | boot 1 runs dictyonos-switch, which writes nextboot/prevboot on the state disk; boot 2 starts that configuration, not the one on its kernel command line |
+| a generation can be selected | boot 1 runs dictyonos-switch, which writes nextboot/prevboot on the state disk; boot 2 starts that configuration and its boot-confirm oneshot records /nix/store/dictyonos-generation-2, not the one on its kernel command line |
 | ssh | a real handshake from the host succeeds on both boots and runs `uname -a` and cat `/proc/1/comm` through it |
 | ssh authentication | dropbear records `Pubkey auth succeeded` for 'root'; the launcher's throwaway key is handed over on the kernel command line in direct mode and seeded into the state disk's `/root/.ssh/authorized_keys` in image mode |
 | the image boots without a host kernel | image mode passes no `-kernel`, `-initrd` or `-append`; the serial log goes SeaBIOS -> `Limine 12.5.2 (x86-64, BIOS)` -> the two-entry menu -> `multiboot2: Loading executable boot():/boot/kernel.elf` |
 | the image root is partition 2 | stage1 logs `root=/dev/vda2` and `mounted read-only system image from /dev/vda2 on /sysroot`; the guest's mount shows `/dev/vda2 on / type ext2 (ro,relatime)` |
 | image generation selection and persistence | the image-mode two-boot run starts the nextboot generation on boot 2 and reports `REBOOT-PERSISTENCE-OK` and `acceptance passed` |
 | image rollback works | `AUTO=1 ROLLBACK=1 nix run .#boot-image` picks Limine's prevboot entry, the kernel command line ends in `dictyonos.rollback=1`, and the initramfs hands off to prevboot |
+| boot confirmation | `boot-confirm` runs after `state-sync`, `lix-daemon` and `ssh`, evaluates `1 + 1` (2) when Lix is present, writes `booted-generation` and resets `boot-attempts` to 0 on `/var/lib/dictyonos`; boot 1, boot 2 and the manual rollback each log `boot-confirm: confirmed ...` |
+| automatic rollback | the `GUARD=1` three-boot regression boots a deliberately broken `nextboot` once (`boot-attempts ... attempt 1`) with no confirmation, then the next boot logs `boot-attempts: rolling back to prevboot`, rewrites `nextboot`, confirms `prevboot`, passes ssh and reports `BOOT-GUARD-OK`; direct and image modes both pass |
 
 ## Notes
 
@@ -658,7 +836,9 @@ and the host reports:
   512 MiB state disk; without it both boots reuse whatever `state.ext2` is
   already there. The image capture used `EPHEMERAL=1` in a separate working
   directory for the same reason, and its rollback run reused that directory's
-  state disk.
+  state disk. The two `GUARD=1` captures used fresh state disks in separate
+  `guard-direct` and `guard-image` directories: the regression deliberately
+  walks through a first boot, so it must not inherit state from an earlier run.
 * The acceptance no longer uses a system-wide sync: the guest asks only for
   `sync -f /var`, a `syncfs` on the state disk, which is the operation Asterinas
   implements. A system-wide sync reports
@@ -674,7 +854,24 @@ and the host reports:
 * A generation has to be a different store path for the switch to mean anything,
   and the image carries exactly one configuration, so boot 1 first copies it to a
   second name inside the writable store (/nix/store/dictyonos-generation-2) and
-  switches to that. The copy is a fixture, not a hashed store path.
+  switches to that. The copy is a fixture, not a hashed store path. Because the
+  copy's `bin/activate` still contains the original configuration's store paths,
+  `/run/current-system` resolves to the original after boot 2; the selected
+  generation is the one stage1 recorded in `/var/lib/dictyonos/boot-candidate`,
+  which `boot-confirm` writes to `booted-generation` (here
+  `/nix/store/dictyonos-generation-2`).
+* The boot-guard fixture is a copy of the running configuration at
+  `/nix/store/dictyonos-broken-generation` whose `bin/activate` is replaced by a
+  script that prints `dictyonos-broken-generation: activate deliberately fails`
+  and exits 1. It never reaches s6-rc, so `boot-confirm` never runs; the host
+  stops that machine from outside once the failure appears in the transcript,
+  and reads the state disk with debugfs to check that `boot-attempts` was left at
+  1. The launcher treats its own stop of the failed machine as expected.
+* `/var/lib/dictyonos` on the state disk holds `booted-generation`,
+  `boot-attempts` and `boot-candidate`. Stage1 exports `init` and
+  `configuration` before `switch_root`, so s6-linux-init's environment dump at
+  `/run/boot` makes `rc.init` activate the generation stage1 selected rather
+  than the configuration baked into the kernel command line of the boot entry.
 * In image mode Limine's menu waits 5 seconds on the serial console before
   booting entry 1 (`dictyonos (nextboot)`); the capture's rollback run sends
   Down + Enter as soon as the menu text appears, before the timeout. The

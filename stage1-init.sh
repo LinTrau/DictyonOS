@@ -171,6 +171,23 @@ fi
 # store, so a stale symlink -- /nix/store rebuilt, the path garbage-collected, a
 # state disk from a different image -- falls through to the next one instead of
 # bricking the boot.
+#
+# Automatic boot guard: the state disk (/var/lib/dictyonos) remembers
+#
+#   booted-generation  the configuration a user-space stage last confirmed as
+#                      having booted successfully (the boot-confirm oneshot in
+#                      default.nix)
+#   boot-attempts      how many consecutive boots of an *unconfirmed* nextboot
+#                      have been started without a confirmation
+#
+# A confirmed generation (candidate == booted-generation) boots normally and is
+# never counted. An unconfirmed candidate gets one try; if it fails to reach the
+# confirmation oneshot, boot-attempts is still 1 on the next boot and stage1
+# falls back to prevboot automatically, logging the decision on the serial
+# console. The fallback also points nextboot at prevboot so the broken
+# generation is not retried on every other boot. A manual
+# dictyonos.rollback=1 keeps its old unconditional "prevboot first" meaning and
+# does not touch the counters.
 ROLLBACK=""
 for x in $CMDLINE; do
     case "$x" in
@@ -178,31 +195,115 @@ for x in $CMDLINE; do
     esac
 done
 
+STATE_DIR="$NEWROOT/var/lib/dictyonos"
+$BB mkdir -p "$STATE_DIR"
+BOOTED="$($BB cat "$STATE_DIR/booted-generation" 2>/dev/null || true)"
+ATTEMPTS="$($BB cat "$STATE_DIR/boot-attempts" 2>/dev/null || true)"
+case "$ATTEMPTS" in ''|*[!0-9]*) ATTEMPTS=0 ;; esac
+NEXTBOOT="$($BB readlink "$PROFILES/nextboot" 2>/dev/null || true)"
+PREVBOOT="$($BB readlink "$PROFILES/prevboot" 2>/dev/null || true)"
+msg "boot state: booted-generation=${BOOTED:-none} boot-attempts=$ATTEMPTS"
+msg "boot state: nextboot=${NEXTBOOT:-none} prevboot=${PREVBOOT:-none}"
+
 FOUND=""
 FROM=""
+usable() {
+    # usable <path>: true when it is a sixos configuration under the mounted
+    # store. boot/init is normally a symlink into the same /nix/store, whose
+    # target is an absolute path. That path only resolves after switch_root, so
+    # test for the symlink itself rather than following it here.
+    [ -n "$1" ] || return 1
+    [ -d "$NEWROOT$1" ] &&
+        { [ -L "$NEWROOT$1/boot/init" ] || [ -e "$NEWROOT$1/boot/init" ]; }
+}
 try() {
     # try <what named it> <path>; sets FOUND/FROM and returns 0 when it is usable.
-    _label="$1"
-    _candidate="$2"
-    [ -n "$_candidate" ] || return 1
-    # boot/init is normally a symlink into the same /nix/store, whose target is
-    # an absolute path. That path only resolves after switch_root, so test for
-    # the symlink itself rather than following it here.
-    if [ -d "$NEWROOT$_candidate" ] &&
-       { [ -L "$NEWROOT$_candidate/boot/init" ] || [ -e "$NEWROOT$_candidate/boot/init" ]; }; then
-        FOUND="$_candidate"
-        FROM="$_label"
+    if usable "$2"; then
+        FOUND="$2"
+        FROM="$1"
         return 0
     fi
-    msg "$_label names $_candidate, which is not a usable configuration"
+    if [ -n "$2" ]; then
+        msg "$1 names $2, which is not a usable configuration"
+    fi
     return 1
+}
+set_attempts() {
+    # Atomic replace, so a power loss cannot leave a half-written count behind.
+    printf '%s\n' "$1" > "$STATE_DIR/boot-attempts.tmp" \
+        && $BB mv -f "$STATE_DIR/boot-attempts.tmp" "$STATE_DIR/boot-attempts"
+}
+save_nextboot() {
+    # Record the automatic rollback in the profiles, so the next boot stays on
+    # the generation that worked instead of retrying the broken one forever.
+    $BB rm -f "$PROFILES/nextboot.new"
+    if $BB ln -s "$1" "$PROFILES/nextboot.new"; then
+        $BB rm -f "$PROFILES/nextboot"
+        if $BB mv -f "$PROFILES/nextboot.new" "$PROFILES/nextboot"; then
+            msg "boot-attempts: nextboot now points at $1"
+        else
+            msg "warning: could not record the automatic rollback in nextboot"
+        fi
+    else
+        msg "warning: could not create a new nextboot symlink"
+    fi
 }
 
 if [ -n "$ROLLBACK" ] && [ "$ROLLBACK" != 0 ]; then
     msg "dictyonos.rollback=$ROLLBACK: prevboot before nextboot"
-    try "prevboot" "$($BB readlink "$PROFILES/prevboot" 2>/dev/null || true)" || true
+    try "prevboot" "$PREVBOOT" || true
+    [ -n "$FOUND" ] || try "nextboot" "$NEXTBOOT" || true
+else
+    # The candidate the launcher asked for: nextboot when it is usable,
+    # otherwise the configuration= from the command line.
+    CANDIDATE=""
+    CANDIDATE_LABEL=""
+    if usable "$NEXTBOOT"; then
+        CANDIDATE="$NEXTBOOT"
+        CANDIDATE_LABEL="nextboot"
+    elif usable "$CONFIGURATION"; then
+        CANDIDATE="$CONFIGURATION"
+        CANDIDATE_LABEL="the kernel command line"
+    fi
+
+    if [ -z "$CANDIDATE" ]; then
+        # Let the final try() print the diagnostics below.
+        msg "no usable candidate: nextboot=${NEXTBOOT:-none} configuration=${CONFIGURATION:-none}"
+    elif [ -n "$BOOTED" ] && [ "$CANDIDATE" = "$BOOTED" ]; then
+        # A generation confirmed before: never counted and never rolled back.
+        # Reset any leftover attempt count from an interrupted switch.
+        if [ "$ATTEMPTS" != 0 ]; then
+            set_attempts 0
+            msg "boot-attempts: $CANDIDATE was confirmed before; reset boot-attempts to 0"
+        else
+            msg "boot-attempts: $CANDIDATE was confirmed before; booting it"
+        fi
+        try "$CANDIDATE_LABEL" "$CANDIDATE" || true
+    elif [ "$ATTEMPTS" -ge 1 ]; then
+        # The previous boot of this unconfirmed candidate never reached the
+        # confirmation stage. Do not try it again: fall back to prevboot.
+        msg "boot-attempts: rolling back to prevboot (previous boot of $CANDIDATE was not confirmed)"
+        if try "prevboot" "$PREVBOOT"; then
+            set_attempts 0
+            save_nextboot "$PREVBOOT"
+        else
+            # No usable prevboot: keep trying the candidate so the error stays
+            # visible instead of leaving the machine with nothing to boot.
+            ATTEMPTS=$((ATTEMPTS + 1))
+            set_attempts "$ATTEMPTS"
+            msg "boot-attempts: no usable prevboot; retrying $CANDIDATE (attempt $ATTEMPTS)"
+            try "$CANDIDATE_LABEL" "$CANDIDATE" || true
+        fi
+    else
+        # First boot of an unconfirmed candidate. Persist the incremented count
+        # before handing off, so a boot that dies in user space still leaves it
+        # behind for the next stage1 (the state disk is synced at the end).
+        ATTEMPTS=$((ATTEMPTS + 1))
+        set_attempts "$ATTEMPTS"
+        msg "boot-attempts: booting unconfirmed $CANDIDATE (attempt $ATTEMPTS)"
+        try "$CANDIDATE_LABEL" "$CANDIDATE" || true
+    fi
 fi
-[ -n "$FOUND" ] || try "nextboot" "$($BB readlink "$PROFILES/nextboot" 2>/dev/null || true)" || true
 [ -n "$FOUND" ] || try "the kernel command line" "$CONFIGURATION" || true
 
 if [ -z "$FOUND" ]; then
@@ -212,6 +313,23 @@ if [ -z "$FOUND" ]; then
     die "cannot continue"
 fi
 msg "handing off to $FOUND/boot/init (from $FROM)"
+
+# Record which configuration this boot is trying, so the user-space
+# boot-confirm stage records the generation stage1 actually selected even when
+# that configuration's own bin/activate happens to link a different path.
+printf '%s\n' "$FOUND" > "$STATE_DIR/boot-candidate.tmp" \
+    && $BB mv -f "$STATE_DIR/boot-candidate.tmp" "$STATE_DIR/boot-candidate"
+
+# s6-linux-init dumps its environment into /run/boot, and sixos' rc.init reads
+# /run/boot/{init,configuration} to choose which configuration's bin/activate
+# to exec. The kernel command line still names whatever configuration was baked
+# in, so without overriding both here a nextboot/prevboot choice would only
+# change which boot/init script stage1 execs -- the same shared s6-linux-init
+# script -- while userspace kept activating the command-line configuration.
+# Exporting the chosen generation makes the selection real. A "command line"
+# fallback is usually the same path, so this is a no-op on a plain boot.
+export init="$FOUND/boot/init"
+export configuration="$FOUND"
 
 # --- hand the pseudo filesystems over ---------------------------------------
 $BB mkdir -p "$NEWROOT/proc" "$NEWROOT/sys" "$NEWROOT/dev" "$NEWROOT/run"
