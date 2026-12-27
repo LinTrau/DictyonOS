@@ -2,7 +2,7 @@
 #
 # Offline cargo vendor tree for the Asterinas kernel build.
 #
-# Asterinas has two independent cargo workspaces with their own lockfiles:
+# Three cargo workspaces/lockfiles matter here:
 #
 #   * the kernel workspace   (asterinas/Cargo.lock)
 #   * the cargo-osdk utility (asterinas/osdk/Cargo.lock), which is *not* a
@@ -10,12 +10,13 @@
 #   * the Rust sysroot crate (the rust-src component's library/Cargo.lock), whose
 #     dependencies -Zbuild-std resolves on its own
 #
-# Both are built in this repository, so the vendor tree has to cover their
+# All three are built in this repository, so the vendor tree has to cover their
 # union. rustPlatform.fetchCargoVendor consumes exactly one Cargo.lock, so a
 # combined lockfile is synthesised first: the [[package]] blocks are copied
-# verbatim and de-duplicated on (name, version). Packages without a `source`
-# (workspace-local path dependencies) stay out of the vendor tree -- they are
-# shipped in the copied source tree instead.
+# verbatim and de-duplicated on (name, version, source). Packages without a
+# `source` (workspace-local path dependencies) are not fetched into the vendor
+# tree -- they are shipped in the copied source tree instead (their entries are
+# still kept in the merged lockfile).
 #
 # fetchCargoVendor is a fixed-output derivation pinned by `vendorHash`.
 # When any of the lockfiles above changes, rebuild once with a deliberately wrong

@@ -8,12 +8,16 @@
 # Layout of the image:
 #
 #   MBR partition table (DOS label)
-#   p1  1 MiB .. 65 MiB   FAT32, bootable (type 0x0c)
+#   p1  1 MiB .. 1 MiB + boot_mib   FAT32, bootable (type 0x0c). boot_mib is
+#                                    computed below from the payload size
+#                                    (25% headroom, minimum 64 MiB), so the
+#                                    default layout ends at 65 MiB.
 #       /boot/limine/limine-bios.sys   Limine BIOS stage 2
 #       /boot/limine/limine.conf       menu: nextboot and prevboot entries
 #       /boot/kernel.elf               Asterinas multiboot2 ELF copy
 #       /boot/initrd                   stage-1 initramfs
-#   p2  65 MiB .. end     ext2, the standard system image (packages.rootfs)
+#   p2  1 MiB + boot_mib .. end      ext2, the standard system image
+#                                    (packages.rootfs)
 #
 # Boot flow without any host -kernel/-initrd/-append:
 #
@@ -146,7 +150,7 @@ pkgs.stdenvNoCC.mkDerivation {
     root_sectors=$((root_bytes / 512))
     root_mib=$((root_bytes / 1048576))
     boot_part_start=2048                         # 1 MiB
-    boot_part_sectors=$((boot_mib * 2048))       # boot_mib MiB (default 64 MiB)
+    boot_part_sectors=$((boot_mib * 2048))       # boot_mib MiB (minimum 64 MiB)
     root_part_start=$((boot_part_start + boot_part_sectors))
     disk_bytes=$(((root_part_start + root_sectors) * 512))
 

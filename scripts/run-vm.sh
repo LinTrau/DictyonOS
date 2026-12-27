@@ -59,7 +59,12 @@
 #       disk instead, and ROLLBACK=1 selects the prevboot entry in the Limine
 #       menu (in AUTO mode the launcher sends the arrow/enter keystrokes).
 #   DICTYONOS_STATE / DICTYONOS_WORKDIR   where the state disk lives
-#   SSH_KEY / SSH_PORT / SSH_WAIT          ssh keypair, forwarded port, timeout
+#   SSH_KEY / SSH_PORT / SSH_BIND / SSH_WAIT
+#       ssh keypair, forwarded port, bind address and timeout. SSH_BIND defaults
+#       to 127.0.0.1 so the guest's root SSH is not exposed to the LAN; the
+#       port-in-use check, ssh/ssh-keyscan probes and shutdown check all use it.
+#       It takes an IPv4 address or hostname (IPv6 literals are rejected); a
+#       wildcard 0.0.0.0 bind is probed on 127.0.0.1.
 #   SERIAL_LOG / SERIAL_LOG_BOOT2 / SERIAL_LOG_HOST
 #       where the boot-1 transcript, the boot-2 transcript and the host-side
 #       evidence (ssh, e2fsck, debugfs) are written
@@ -70,7 +75,10 @@
 #       (image mode uses the same variables)
 #   MEM, SMP, CPU, QEMU_BIN, ENABLE_KVM, NET, AUTO, AUTO_WAIT, BOOT2, TIMEOUT,
 #   STEP_WAIT, HALT_WAIT, CMDLINE, GUARD, GUARD_FAIL_WAIT, GUARD_BROKEN_SETTLE,
-#   SERIAL_LOG_GUARD_SETUP, SERIAL_LOG_GUARD_BROKEN, SERIAL_LOG_GUARD_ROLLBACK
+#   EPHEMERAL, ROLLBACK
+#       remaining knobs. EPHEMERAL=1 recreates the state disk; GUARD=1 always
+#       starts from a fresh state disk. GUARD_FAIL_WAIT and GUARD_BROKEN_SETTLE
+#       tune the broken-boot wait and settle times.
 #
 # HALT_WAIT has to cover the whole scripted sequence: the machine only goes away
 # after the acceptance steps have been typed and answered, and the host notices
@@ -115,6 +123,17 @@ GUARD="${GUARD:-0}"
 TIMEOUT="${TIMEOUT:-240}"
 QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
 SSH_PORT="${SSH_PORT:-2222}"
+SSH_BIND="${SSH_BIND:-127.0.0.1}"
+# QEMU binds the forwarding rule on SSH_BIND; every host-side probe connects
+# to the same address. A wildcard bind is probed on loopback instead.
+SSH_ADDR="$SSH_BIND"
+case "$SSH_BIND" in
+  0.0.0.0) SSH_ADDR=127.0.0.1 ;;
+  *:* )
+    echo "error: SSH_BIND=$SSH_BIND: IPv6 bind addresses are not supported; use an IPv4 address" >&2
+    exit 1
+    ;;
+esac
 LOG="${SERIAL_LOG:-$PWD/serial.log}"
 LOG2="${SERIAL_LOG_BOOT2:-${LOG%.log}-boot2.log}"
 GLOG_SETUP="${SERIAL_LOG_GUARD_SETUP:-${LOG%.log}-guard-setup.log}"
@@ -141,6 +160,17 @@ if [ -z "$BOOT_IMAGE" ]; then
 fi
 
 # ---------------------------------------------------------------- state disk
+# Fail immediately if another VM is still holding the forwarded port: QEMU
+# would otherwise abort with "Could not set up host forwarding rule" and the
+# run would sit through the full TIMEOUT for nothing. This check runs before
+# the state disk is created or wiped, so a port conflict can never corrupt an
+# existing VM's state disk, and before image mode seeds a key into it.
+if [ "$NET" != "0" ] && (exec 3<>"/dev/tcp/$SSH_ADDR/$SSH_PORT") 2>/dev/null; then
+  echo "error: $SSH_ADDR:$SSH_PORT is already in use (another dictyonos VM?)" >&2
+  echo "       stop it, or set SSH_PORT=<other port>" >&2
+  exit 1
+fi
+
 mkdir -p "$WORKDIR"
 if [ "${EPHEMERAL:-0}" = "1" ] \
    || { [ "${AUTO:-0}" = "1" ] && [ "${GUARD:-0}" = "1" ]; } \
@@ -162,23 +192,62 @@ fi
 # exactly the file dropbear reads. dropbear only rewrites that file when
 # dictyonos.ssh_key= is on the command line, which never happens in image mode.
 EXTRA_CMDLINE=""
+SSH_KEY_TYPE=""
+SSH_KEY_BLOB=""
+
+# Read and validate the public half of SSH_KEY. Both modes pass the key to the
+# guest (direct mode on the kernel command line, image mode into
+# authorized_keys), so a malformed key has to fail here instead of producing an
+# unbootable command line or an authorized_keys file dropbear quietly ignores.
+read_ssh_public_key() {
+  if [ ! -s "$SSH_KEY.pub" ]; then
+    echo "error: missing ssh public key $SSH_KEY.pub" >&2
+    exit 1
+  fi
+  SSH_KEY_TYPE=""
+  SSH_KEY_BLOB=""
+  read -r SSH_KEY_TYPE SSH_KEY_BLOB _ < "$SSH_KEY.pub" || true
+  case "$SSH_KEY_TYPE" in
+    ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com) ;;
+    *)
+      echo "error: unsupported ssh public key type '$SSH_KEY_TYPE' in $SSH_KEY.pub" >&2
+      echo "       expected an OpenSSH public key line: '<type> <base64>[ comment]'" >&2
+      exit 1
+      ;;
+  esac
+  if [ -z "$SSH_KEY_BLOB" ] || ! printf '%s' "$SSH_KEY_BLOB" | base64 -d >/dev/null 2>&1; then
+    echo "error: invalid ssh public key base64 in $SSH_KEY.pub" >&2
+    exit 1
+  fi
+}
+
 if [ "$NET" != "0" ]; then
   SSH_KEY="${SSH_KEY:-$WORKDIR/id_ed25519}"
   if [ ! -f "$SSH_KEY" ]; then
     ssh-keygen -q -t ed25519 -N "" -C dictyonos -f "$SSH_KEY"
   fi
+  read_ssh_public_key
   if [ -n "$BOOT_IMAGE" ]; then
     echo "==> seeding the ssh public key into $STATE:/root/.ssh/authorized_keys"
     auth_tmp="$WORKDIR/authorized_keys.seed.$$"
     existing_tmp="$WORKDIR/authorized_keys.prev.$$"
     rm -f "$auth_tmp" "$existing_tmp"
     LC_ALL=C debugfs -R "dump /root/.ssh/authorized_keys \"$existing_tmp\"" "$STATE" >/dev/null 2>&1 || true
-    {
-      if [ -s "$existing_tmp" ]; then
-        grep -v ' dictyonos$' "$existing_tmp" || true
-      fi
-      cat "$SSH_KEY.pub"
-    } > "$auth_tmp"
+    if [ -s "$existing_tmp" ]; then
+      # Keep user-installed keys, but drop any previous copy of the key being
+      # installed and any managed line (old comment 'dictyonos' or the current
+      # 'dictyonos-managed'), so repeated runs replace one line instead of
+      # appending duplicates.
+      awk -v type="$SSH_KEY_TYPE" -v blob="$SSH_KEY_BLOB" '
+        NF == 0 { next }
+        $1 == type && $2 == blob { next }
+        $NF == "dictyonos-managed" || $NF == "dictyonos" { next }
+        { print }
+      ' "$existing_tmp" > "$auth_tmp"
+    else
+      : > "$auth_tmp"
+    fi
+    printf '%s %s dictyonos-managed\n' "$SSH_KEY_TYPE" "$SSH_KEY_BLOB" >> "$auth_tmp"
     rm -f "$existing_tmp"
     debugfs -w -R "mkdir /root" "$STATE" >/dev/null 2>&1 || true
     debugfs -w -R "sif /root mode 040700" "$STATE" >/dev/null 2>&1 || true
@@ -189,18 +258,8 @@ if [ "$NET" != "0" ]; then
     debugfs -w -R "sif /root/.ssh mode 040700" "$STATE" >/dev/null
     rm -f "$auth_tmp"
   else
-    read -r KEY_TYPE KEY_BLOB _ < "$SSH_KEY.pub"
-    EXTRA_CMDLINE="dictyonos.ssh_key_type=$KEY_TYPE dictyonos.ssh_key=$KEY_BLOB"
+    EXTRA_CMDLINE="dictyonos.ssh_key_type=$SSH_KEY_TYPE dictyonos.ssh_key=$SSH_KEY_BLOB"
   fi
-fi
-
-# Fail immediately if another VM is still holding the forwarded port: QEMU
-# would otherwise abort with "Could not set up host forwarding rule" and the
-# run would sit through the full TIMEOUT for nothing.
-if [ "$NET" != "0" ] && (exec 3<>"/dev/tcp/127.0.0.1/$SSH_PORT") 2>/dev/null; then
-  echo "error: 127.0.0.1:$SSH_PORT is already in use (another dictyonos VM?)" >&2
-  echo "       stop it, or set SSH_PORT=<other port>" >&2
-  exit 1
 fi
 
 if [ -n "$BOOT_IMAGE" ]; then
@@ -234,7 +293,6 @@ else
   CPU="${CPU:-Icelake-Server,+x2apic,+vmx}"
 fi
 
-SSH_BIND="${SSH_BIND:-127.0.0.1}"
 NET_ARGS=()
 if [ "$NET" != "0" ]; then
   # QEMU user-mode networking: 10.0.2.0/24, gateway 10.0.2.2, DNS 10.0.2.3, and
@@ -262,7 +320,7 @@ QEMU_ARGS=(
   # CPUs, and QEMU sits there until TIMEOUT. With it, `poweroff -f` in the guest
   # makes QEMU exit on its own with status (0x10 << 1) | 1 = 33.
   -device isa-debug-exit,iobase=0xf4,iosize=0x04
-  "${ACCEL_ARGS[@]}"
+  ${ACCEL_ARGS[@]+"${ACCEL_ARGS[@]}"}
 )
 
 if [ -n "$BOOT_IMAGE" ]; then
@@ -291,7 +349,7 @@ QEMU_ARGS+=(
   -device virtio-serial-pci,disable-legacy=on,disable-modern=off
   -object rng-random,id=rng0,filename=/dev/urandom
   -device virtio-rng-pci,bus=pcie.0,addr=0x9,disable-legacy=on,disable-modern=off,rng=rng0
-  "${NET_ARGS[@]}"
+  ${NET_ARGS[@]+"${NET_ARGS[@]}"}
 )
 
 if [ -n "$BOOT_IMAGE" ]; then
@@ -300,7 +358,7 @@ if [ -n "$BOOT_IMAGE" ]; then
   echo "    state  : $STATE (writable vdb)"
   echo "    net    : $NET"
   if [ "$NET" != "0" ]; then
-    echo "    ssh    : ssh -i $SSH_KEY -p $SSH_PORT root@127.0.0.1"
+    echo "    ssh    : ssh -i $SSH_KEY -p $SSH_PORT root@$SSH_ADDR"
   fi
   if [ "${ROLLBACK:-0}" = "1" ]; then
     if [ "${AUTO:-0}" = "1" ]; then
@@ -319,7 +377,7 @@ else
   echo "    state  : $STATE (writable vdb)"
   echo "    net    : $NET"
   if [ "$NET" != "0" ]; then
-    echo "    ssh    : ssh -i $SSH_KEY -p $SSH_PORT root@127.0.0.1"
+    echo "    ssh    : ssh -i $SSH_KEY -p $SSH_PORT root@$SSH_ADDR"
   fi
   echo "    poweroff: isa-debug-exit on port 0xf4; the guest stops the machine itself"
   echo "    cmdline: $CMDLINE"
@@ -342,14 +400,14 @@ verify_ssh() {
   local opts=(-i "$SSH_KEY" -p "$SSH_PORT"
               -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
               -o BatchMode=yes -o ConnectTimeout=3)
-  echo "==> waiting for sshd on 127.0.0.1:$SSH_PORT"
+  echo "==> waiting for sshd on $SSH_ADDR:$SSH_PORT"
   while [ "$SECONDS" -lt "$deadline" ]; do
-    if ssh "${opts[@]}" root@127.0.0.1 "echo SSH-OK" 2>/dev/null | grep -q SSH-OK; then
+    if ssh "${opts[@]}" root@"$SSH_ADDR" "echo SSH-OK" 2>/dev/null | grep -q SSH-OK; then
       echo "==> ssh handshake succeeded; running a remote command"
-      ssh "${opts[@]}" root@127.0.0.1 "uname -a; cat /proc/1/comm; echo SSH-REMOTE-OK"
+      ssh "${opts[@]}" root@"$SSH_ADDR" "uname -a; cat /proc/1/comm; echo SSH-REMOTE-OK"
       # Boot 2 has to present this same key: that is what proves dropbear reused
       # the host key it stored on the state disk instead of making a new one.
-      ssh-keyscan -p "$SSH_PORT" -t ed25519 127.0.0.1 2>/dev/null | grep -v '^#' >"$1" || true
+      ssh-keyscan -p "$SSH_PORT" -t ed25519 "$SSH_ADDR" 2>/dev/null | grep -v '^#' >"$1" || true
       return 0
     fi
     sleep 2
@@ -399,12 +457,12 @@ stop_vm() {
   fi
   local n
   for n in $(seq 1 20); do
-    if ! (exec 3<>"/dev/tcp/127.0.0.1/$SSH_PORT") 2>/dev/null; then
+    if ! (exec 3<>"/dev/tcp/$SSH_ADDR/$SSH_PORT") 2>/dev/null; then
       return 0
     fi
     sleep 0.5
   done
-  echo "==> warning: 127.0.0.1:$SSH_PORT is still held after stopping the VM" >&2
+  echo "==> warning: $SSH_ADDR:$SSH_PORT is still held after stopping the VM" >&2
   return 1
 }
 
@@ -732,6 +790,7 @@ run_guard_broken() {
   CURRENT_LOG="$log"
   auto_guard_broken | run_qemu "$log" &
   VM_PID=$!
+  remember_feeder_pid
   if wait_log "$log" "activate deliberately fails" "${GUARD_FAIL_WAIT:-120}"; then
     echo "==> guard broken boot: the broken generation failed before s6-rc, as expected" | tee -a "$HOST_LOG"
   else
@@ -750,6 +809,8 @@ run_guard_broken() {
     echo "==> guard broken boot: the failed machine could not be stopped cleanly" >&2
     rc=1
   fi
+  VM_PID=""
+  FEEDER_PID=""
   return "$rc"
 }
 
@@ -873,16 +934,62 @@ run_guard_regression() {
 # Run one boot: feed it the commands, verify ssh against it while it comes up,
 # then wait for the machine to go away and report how it went away.
 VM_PID=""
+FEEDER_PID=""
+
+# The command feeder and the QEMU launcher form one pipeline. `$!` is the last
+# process (timeout/QEMU), while `jobs -p` reports the pipeline's leader, which
+# is the feeder subshell; remember it so cleanup can stop the feeder too.
+remember_feeder_pid() {
+  local job
+  FEEDER_PID=""
+  for job in $(jobs -p); do
+    if [ "$job" != "$VM_PID" ]; then
+      FEEDER_PID="$job"
+      break
+    fi
+  done
+}
+
 cleanup_auto_vm() {
+  # Never block here: `wait "$VM_PID"` waits for the whole pipeline job,
+  # including the feeder's guest-step sleeps (up to 35 s), which made a signal
+  # look like a hang. Kill with a bounded grace, force-kill if still alive, and
+  # stop the feeder too; this runs on the way out, so there is nothing to reap.
   if [ -n "${VM_PID:-}" ] && kill -0 "$VM_PID" 2>/dev/null; then
     kill -TERM "$VM_PID" 2>/dev/null || true
     for _ in $(seq 1 15); do
       kill -0 "$VM_PID" 2>/dev/null || break
       sleep 0.2
     done
-    kill -KILL "$VM_PID" 2>/dev/null || true
-    wait "$VM_PID" 2>/dev/null || true
+    if kill -0 "$VM_PID" 2>/dev/null; then
+      kill -KILL "$VM_PID" 2>/dev/null || true
+    fi
   fi
+  # Stop the feeder subshell and its current child (usually a guest-step
+  # `sleep`) too, without waiting for either. The children file is a Linux
+  # procfs convenience; when it is unavailable only the feeder is killed.
+  if [ -n "${FEEDER_PID:-}" ] && kill -0 "$FEEDER_PID" 2>/dev/null; then
+    local child children=""
+    if [ -r "/proc/$FEEDER_PID/task/$FEEDER_PID/children" ]; then
+      children="$(cat "/proc/$FEEDER_PID/task/$FEEDER_PID/children" 2>/dev/null || true)"
+    fi
+    for child in $children; do
+      kill -TERM "$child" 2>/dev/null || true
+      kill -KILL "$child" 2>/dev/null || true
+    done
+    kill -TERM "$FEEDER_PID" 2>/dev/null || true
+    kill -KILL "$FEEDER_PID" 2>/dev/null || true
+  fi
+  VM_PID=""
+  FEEDER_PID=""
+}
+
+check_step_timeouts() {
+  if grep -q "DICTYONOS-STEP-TIMEOUT-" "$HOST_LOG" 2>/dev/null; then
+    echo "==> one or more scripted guest steps timed out without answering" >&2
+    return 1
+  fi
+  return 0
 }
 
 run_boot() {
@@ -890,6 +997,7 @@ run_boot() {
   CURRENT_LOG="$log"
   "$feeder" | run_qemu "$log" &
   VM_PID=$!
+  remember_feeder_pid
   if [ "$NET" != "0" ]; then
     verify_ssh "$keys" 2>&1 | tee -a "$HOST_LOG" || rc=$?
   fi
@@ -901,27 +1009,36 @@ run_boot() {
     wait "$VM_PID" || VM_STATUS=$?
   fi
   VM_PID=""
+  FEEDER_PID=""
   report_stop "$label" || rc=$?
   return "$rc"
 }
 
 if [ "${AUTO:-0}" = "1" ]; then
-  trap cleanup_auto_vm EXIT INT TERM
+  # EXIT cleans up; INT/TERM clean up and then exit with the conventional
+  # 128+signal status instead of returning into the wait loop. cleanup_auto_vm
+  # clears VM_PID so the EXIT trap that follows exit is a no-op.
+  trap cleanup_auto_vm EXIT
+  trap 'cleanup_auto_vm; exit 130' INT
+  trap 'cleanup_auto_vm; exit 143' TERM
   : >"$HOST_LOG"
   FAIL=0
   CURRENT_LOG=""
   VM_PID=""
+  FEEDER_PID=""
   VM_STATUS=""
 
   if [ "${GUARD:-0}" = "1" ]; then
     if run_guard_regression; then
-      echo "==> acceptance passed"
-      echo
-      echo "==> guard setup transcript:    $GLOG_SETUP"
-      echo "==> guard broken transcript:   $GLOG_BROKEN"
-      echo "==> guard rollback transcript: $GLOG_ROLLBACK"
-      echo "==> host-side evidence:        $HOST_LOG"
-      exit 0
+      if check_step_timeouts; then
+        echo "==> acceptance passed"
+        echo
+        echo "==> guard setup transcript:    $GLOG_SETUP"
+        echo "==> guard broken transcript:   $GLOG_BROKEN"
+        echo "==> guard rollback transcript: $GLOG_ROLLBACK"
+        echo "==> host-side evidence:        $HOST_LOG"
+        exit 0
+      fi
     fi
     echo "==> boot-guard regression FAILED" >&2
     exit 1
@@ -992,10 +1109,7 @@ if [ "${AUTO:-0}" = "1" ]; then
     fi
   fi
 
-  if grep -q "DICTYONOS-STEP-TIMEOUT-" "$HOST_LOG" 2>/dev/null; then
-    echo "==> one or more scripted guest steps timed out without answering" >&2
-    FAIL=1
-  fi
+  check_step_timeouts || FAIL=1
   if [ "$FAIL" != "0" ]; then
     echo "==> acceptance FAILED" >&2
     exit 1

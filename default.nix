@@ -28,7 +28,8 @@
   sixos-src,
   infuse-src,
 
-  # Optional yants source file from flake.lock; falls back to the pinned
+  # Optional yants source file (the default.nix of tvl's yants), passed by
+  # flake.nix from the locked tvl-fyi/depot input; falls back to the pinned
   # fetchurl below when default.nix is evaluated without flakes.
   yants-src ? null,
 
@@ -344,15 +345,32 @@ let
     if [ -z "$gen" ]; then
       gen="$(readlink /run/current-system 2>/dev/null || true)"
     fi
+    # Same validity rules as usable() in stage1-init.sh and is_valid_cfg() in
+    # dictyonos-switch: a sixos configuration directly under /nix/store, with
+    # no '..' traversal, boot/init and an executable bin/activate.
     case "$gen" in
       /nix/store/*) ;;
       *)
-        echo "boot-confirm: /run/current-system does not name a store configuration (got '$gen')"
+        echo "boot-confirm: configuration path is not under /nix/store (got '$gen')"
         exit 1
         ;;
     esac
+    case "$gen" in
+      */../*|*/..)
+        echo "boot-confirm: configuration path contains '..' (got '$gen')"
+        exit 1
+        ;;
+    esac
+    if [ ! -d "$gen" ]; then
+      echo "boot-confirm: $gen is not a directory under /nix/store"
+      exit 1
+    fi
     if [ ! -e "$gen/boot/init" ] && [ ! -L "$gen/boot/init" ]; then
       echo "boot-confirm: $gen has no boot/init"
+      exit 1
+    fi
+    if [ ! -x "$gen/bin/activate" ]; then
+      echo "boot-confirm: $gen has no executable bin/activate"
       exit 1
     fi
     if [ ! -e /run/current-system ]; then
@@ -360,37 +378,38 @@ let
       exit 1
     fi
 
-    # Verify supervised longruns actually stayed up and opened their sockets:
-    # s6-rc considers a longrun without notification-fd "up" the moment s6-svc
-    # spawns ./run, so ordering alone does not prove readiness.
+    # Verify the state-sync longrun is still up. s6-rc considers a longrun
+    # without notification-fd "up" the moment s6-svc spawns ./run, so ordering
+    # alone does not prove it stayed alive.
     if [ "$(${pkgs.s6}/bin/s6-svstat -o up /run/service/state-sync 2>/dev/null || true)" != "true" ]; then
       echo "boot-confirm: state-sync service is not up"
       exit 1
     fi
 
     # Prove both the writable store AND the Lix daemon socket work when Lix is
-    # part of the profile (Lix is absent from the minimal profile).
+    # part of the profile (Lix is absent from the minimal profile). Both
+    # probes are time-bounded so a wedged daemon or store cannot eat the whole
+    # oneshot timeout-up budget (180000 ms, see the boot-confirm target).
     if [ -x /run/current-system/sw/bin/nix ]; then
       if [ -d /run/service/lix-daemon ]; then
-        t=0
         daemon_ok=0
-        while [ "$t" -lt 30 ]; do
+        daemon_deadline=$(( $(${pkgs.busybox}/bin/date +%s) + 30 ))
+        while [ "$(${pkgs.busybox}/bin/date +%s)" -lt "$daemon_deadline" ]; do
           if [ "$(${pkgs.s6}/bin/s6-svstat -o up /run/service/lix-daemon 2>/dev/null || true)" = "true" ] \
              && [ -S /nix/var/nix/daemon-socket/socket ] \
-             && /run/current-system/sw/bin/nix store ping --store daemon >/dev/null 2>&1; then
+             && ${pkgs.busybox}/bin/timeout 5 /run/current-system/sw/bin/nix store ping --store daemon >/dev/null 2>&1; then
             daemon_ok=1
             break
           fi
           sleep 1
-          t=$((t + 1))
         done
         if [ "$daemon_ok" != 1 ]; then
           echo "boot-confirm: lix-daemon failed readiness probe within 30s"
           exit 1
         fi
       fi
-      out="$(/run/current-system/sw/bin/nix eval --expr '1 + 1' 2>&1)" || {
-        echo "boot-confirm: nix eval failed: $out"
+      out="$(${pkgs.busybox}/bin/timeout 10 /run/current-system/sw/bin/nix eval --expr '1 + 1' 2>&1)" || {
+        echo "boot-confirm: nix eval failed or timed out: $out"
         exit 1
       }
       if [ "$out" != 2 ]; then
@@ -399,30 +418,38 @@ let
       fi
     fi
 
-    # When ssh is part of the profile, wait for dropbear to finish its address
-    # lookup, exec the dropbear binary, and answer a real TCP banner handshake
-    # over loopback (sshRun binds 127.0.0.1:22 alongside the NIC address because
-    # Asterinas does not hairpin connections sent to a non-loopback local IP).
+    # When ssh is part of the profile, wait for the readiness marker sshRun
+    # writes right before it execs dropbear (after its IPv4 address wait and
+    # host-key setup), then confirm dropbear is the running process and
+    # answers a real TCP banner handshake over loopback (sshRun binds
+    # 127.0.0.1:22 alongside the NIC address because Asterinas does not
+    # hairpin connections sent to a non-loopback local IP).
+    #
+    # Waiting for the marker is what keeps a no-NIC or DHCP-failure boot (60s
+    # wait inside sshRun) from tripping this readiness probe. The 120s budget
+    # starts after the Lix probes above, so the worst case (30s + 10s + 120s)
+    # stays inside the oneshot's timeout-up = 180000 ms.
     if [ -d /run/service/ssh ]; then
-      t=0
       ssh_ok=0
-      while [ "$t" -lt 65 ]; do
-        ssh_pid="$(${pkgs.s6}/bin/s6-svstat -o pid /run/service/ssh 2>/dev/null || true)"
-        ssh_comm="$(cat "/proc/$ssh_pid/comm" 2>/dev/null || true)"
-        # Pass -s 127.0.0.1: busybox nc calls bind(0.0.0.0:0) when -s is omitted,
-        # which Asterinas rejects with EADDRNOTAVAIL (gotcha 8).
-        if [ "$(${pkgs.s6}/bin/s6-svstat -o up /run/service/ssh 2>/dev/null || true)" = "true" ] \
-           && [ "$ssh_comm" = "dropbear" ] \
-           && ${pkgs.busybox}/bin/nc -n -s 127.0.0.1 -w 2 127.0.0.1 22 </dev/null 2>/dev/null \
-                | ${pkgs.busybox}/bin/grep -q '^SSH-2[.]0-'; then
-          ssh_ok=1
-          break
+      ssh_deadline=$(( $(${pkgs.busybox}/bin/date +%s) + 120 ))
+      while [ "$(${pkgs.busybox}/bin/date +%s)" -lt "$ssh_deadline" ]; do
+        if [ -e /run/dropbear.ready ]; then
+          ssh_pid="$(${pkgs.s6}/bin/s6-svstat -o pid /run/service/ssh 2>/dev/null || true)"
+          ssh_comm="$(cat "/proc/$ssh_pid/comm" 2>/dev/null || true)"
+          # Pass -s 127.0.0.1: busybox nc calls bind(0.0.0.0:0) when -s is omitted,
+          # which Asterinas rejects with EADDRNOTAVAIL (gotcha 8).
+          if [ "$(${pkgs.s6}/bin/s6-svstat -o up /run/service/ssh 2>/dev/null || true)" = "true" ] \
+             && [ "$ssh_comm" = "dropbear" ] \
+             && ${pkgs.busybox}/bin/nc -n -s 127.0.0.1 -w 2 127.0.0.1 22 </dev/null 2>/dev/null \
+                  | ${pkgs.busybox}/bin/grep -q '^SSH-2[.]0-'; then
+            ssh_ok=1
+            break
+          fi
         fi
         sleep 1
-        t=$((t + 1))
       done
       if [ "$ssh_ok" != 1 ]; then
-        echo "boot-confirm: ssh (dropbear) failed TCP banner probe within 65s"
+        echo "boot-confirm: ssh (dropbear) did not become ready within 120s"
         exit 1
       fi
     fi
@@ -462,6 +489,11 @@ let
     #!${pkgs.busybox}/bin/sh
     exec 2>&1
 
+    # /run is a tmpfs recreated every boot. Remove any readiness marker left
+    # behind by a previous run of this service (s6-supervise restart); it is
+    # written again just before dropbear is exec'd.
+    ${pkgs.busybox}/bin/rm -f /run/dropbear.ready /run/dropbear.ready.tmp
+
     KEYDIR=/var/lib/dropbear
     AUTH=/root/.ssh/authorized_keys
     AUTH_DIR="$(dirname "$AUTH")"
@@ -498,13 +530,15 @@ let
     fi
 
     if [ -n "$kblob" ]; then
-      # Preserve any user-managed keys on the state disk while replacing only
-      # the launcher-managed 'dictyonos' entry atomically with mode 0600.
+      # Preserve user-managed keys on the state disk while replacing only the
+      # launcher-managed entries: the current comment tag 'dictyonos-managed'
+      # (written here and seeded by image mode in scripts/run-vm.sh) and the
+      # legacy 'dictyonos' tag. The replacement is atomic with mode 0600.
       {
         if [ -f "$AUTH" ]; then
-          ${pkgs.busybox}/bin/grep -v ' dictyonos$' "$AUTH" 2>/dev/null || true
+          ${pkgs.busybox}/bin/grep -v -e ' dictyonos-managed$' -e ' dictyonos$' "$AUTH" 2>/dev/null || true
         fi
-        printf '%s %s dictyonos\n' "$ktype" "$kblob"
+        printf '%s %s dictyonos-managed\n' "$ktype" "$kblob"
       } > "$AUTH.tmp"
       chmod 0600 "$AUTH.tmp"
       ${pkgs.busybox}/bin/mv -Tf "$AUTH.tmp" "$AUTH"
@@ -553,6 +587,21 @@ let
       set -- "$@" -r "$KEYDIR/dropbear_ed25519_host_key"
     else
       set -- "$@" -R
+    fi
+
+    # Signal boot-confirm that this run script is done waiting for an IPv4
+    # address and about to exec dropbear. Written atomically; boot-confirm
+    # still requires dropbear's process name and a real SSH banner before it
+    # confirms, and /run is a tmpfs recreated every boot, so the marker can
+    # never be stale across boots. Failing to write it is not fatal here:
+    # dropbear itself is still started.
+    ${pkgs.busybox}/bin/rm -f /run/dropbear.ready.tmp
+    if printf 'ready\n' > /run/dropbear.ready.tmp \
+       && ${pkgs.busybox}/bin/mv -Tf /run/dropbear.ready.tmp /run/dropbear.ready; then
+      :
+    else
+      ${pkgs.busybox}/bin/rm -f /run/dropbear.ready.tmp
+      echo "dropbear: warning: could not write /run/dropbear.ready"
     fi
 
     exec ${pkgs.dropbear}/bin/dropbear "$@"
@@ -816,7 +865,10 @@ let
         # the longruns that make the system useful.
         boot-confirm = hostFinal.six.mkOneshot {
           up = bootConfirmRun;
-          timeout-up = 120000;
+          # 180 s: up to 30 s for the Lix daemon probe, 10 s for nix eval and
+          # 120 s for ssh readiness (sshRun may itself wait 60 s for an IPv4
+          # address before it signals readiness).
+          timeout-up = 180000;
           passthru.after = [ hostFinal.targets.state-sync ]
             ++ lib.optionals profileAttrs.hasSsh [ hostFinal.targets.ssh ]
             ++ lib.optionals profileAttrs.hasLix [ hostFinal.targets.lix-daemon ];
@@ -853,8 +905,9 @@ let
     nixpkgs-path = nixpkgs-src;
     inherit infuse;
     # sixos' default fetches yants from code.tvl.fyi, which now answers the
-    # fetch with a Cloudflare 403.  flake.nix passes yants-src from flake.lock;
-    # keep the content-addressed fetchurl fallback for non-flake evaluation.
+    # fetch with a Cloudflare challenge (403). flake.nix passes the yants
+    # source file from the locked tvl-fyi/depot input; keep the same
+    # content-addressed fetchurl fallback for non-flake evaluation.
     yants = import (
       if yants-src != null then
         yants-src

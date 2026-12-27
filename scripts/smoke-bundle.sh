@@ -1,23 +1,28 @@
 #!/usr/bin/env bash
 #
-# Boot a release bundle and prove it is usable before anyone downloads it.
+# Boot a published release artifact and prove it is usable before anyone
+# downloads it.
 #
-#   ./scripts/smoke-bundle.sh dist/dictyonos-v0.2.0-x86_64-qemu.tar.zst
+#   ./scripts/smoke-bundle.sh dist/dictyonos-v0.3.0-x86_64-qemu.tar.zst
 #   ./scripts/smoke-bundle.sh dist/dictyonos-v0.3.0-x86_64-bootable.img.zst
-#   ./scripts/smoke-bundle.sh dist/dictyonos-v0.2.0-x86_64
+#   ./scripts/smoke-bundle.sh dist/dictyonos-v0.3.0-x86_64
 #
-# The bundle is unpacked into a scratch directory and booted with the start.sh
-# it ships, so the smoke test exercises exactly the files the release attaches
-# and nothing from the Nix store. It then waits for ssh, runs a command in the
-# guest, asks the guest to power itself off, and checks that the launcher
-# translated QEMU's poweroff status into success.
+# A qemu bundle (or a bare bundle directory) is unpacked into a scratch
+# directory and booted with the start.sh it ships. A bootable disk image
+# (compressed or not) is decompressed into the scratch directory and booted
+# with this repository's run-vm.sh in image mode, because an image has no
+# start.sh of its own. Either way the smoke test exercises exactly the file the
+# release attaches and nothing from the Nix store. It then waits for ssh, runs a
+# command in the guest, asks the guest to power itself off, and checks that the
+# launcher translated QEMU's poweroff status into success.
 #
-# The release workflow calls this before it publishes. A bundle that cannot
-# boot, cannot answer ssh, or cannot shut itself down must not be attached to a
-# release.
+# The release workflow calls this for both published artifacts before it
+# publishes. An artifact that cannot boot, cannot answer ssh, or cannot shut
+# itself down must not be attached to a release.
 #
 # Needs qemu-system-x86_64, mkfs.ext2 (e2fsprogs), ssh/ssh-keygen (openssh),
-# timeout (coreutils), pkill (procps) and, for a .tar.zst, zstd.
+# timeout (coreutils), pkill/pgrep (procps) and, for a .tar.zst or .img.zst,
+# zstd.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,9 +55,18 @@ cleanup() {
     kill -9 "$vm_pid" 2>/dev/null || true
   fi
   # QEMU runs under `timeout` in a subshell, so the launcher being gone is not
-  # proof the machine is: match the machine by the scratch directory path.
-  pkill -F /dev/null 2>/dev/null || true
-  pkill -f -- "$work/bundle/" 2>/dev/null || true
+  # proof the machine is: match the QEMU process by the scratch paths it was
+  # given on its command line. The pattern deliberately includes `file=` so it
+  # cannot match the launcher's `tee .../bundle/serial.log`, which would cut the
+  # transcript short before it is copied to SMOKE_ARTIFACTS below.
+  pkill -f -- "file=$work/bundle/" 2>/dev/null || true
+  for _ in $(seq 1 20); do
+    pgrep -f -- "file=$work/bundle/" >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+  # Give `tee` (a process substitution inside run-vm.sh) a moment to notice
+  # EOF and flush serial.log before the artifacts are copied.
+  sleep 0.2
   # SMOKE_ARTIFACTS keeps the transcripts around for a CI failure: a smoke test
   # that only says "it did not boot" is not much use from another machine.
   if [ -n "${SMOKE_ARTIFACTS:-}" ] && [ -d "$work" ]; then
@@ -63,9 +77,12 @@ cleanup() {
       [ -f "$f" ] && cp -a "$f" "$SMOKE_ARTIFACTS"/ || true
     done
   fi
+  vm_pid=""
   rm -rf "$work"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 image_mode=0
 mkdir -p "$work/bundle"

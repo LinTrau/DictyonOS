@@ -1,9 +1,9 @@
 # Verifying a dictyonos release
 
 A release attaches six files.  [.github/workflows/release.yml](../.github/workflows/release.yml)
-builds them from the tagged tree, boots the qemu bundle before publishing, signs
-the checksum manifest, and verifies its own signature before anything is
-uploaded:
+builds them from the tagged tree, boots both published bootable artifacts (the
+qemu bundle archive and the bootable disk image) before publishing, signs the
+checksum manifest, and verifies its own signature before anything is uploaded:
 
 | asset | what it is |
 | --- | --- |
@@ -33,9 +33,12 @@ job.
 
 ## Verify the signature over SHA256SUMS
 
-Install [cosign](https://github.com/sigstore/cosign) (for example with
-`nix shell nixpkgs#cosign --command ...`, as the release workflow does) and
-verify the Sigstore bundle:
+Install [cosign](https://github.com/sigstore/cosign) and verify the Sigstore
+bundle.  The release workflow runs cosign from the flake's locked nixpkgs-lix
+input (`nix shell --inputs-from . nixpkgs-lix#cosign --command cosign ...`);
+from a checkout of this repository you can prefix the commands below with
+`nix shell --inputs-from . nixpkgs-lix#cosign --command` to use that same
+pinned cosign:
 
 ```sh
 cosign verify-blob \

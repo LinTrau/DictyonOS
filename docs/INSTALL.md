@@ -46,9 +46,11 @@ Disk space, with the numbers the build actually produces:
   That is several GiB; the only measured figure in this repository is the 596 MiB
   image itself, so treat the store number as a budget rather than a measurement,
   or let `nixConfig` substitute the cached outputs;
-* the self-bootable image (`packages.bootImage`) is another 661 MiB: a 64 MiB
-  FAT32 boot partition plus the same 596 MiB ext2 rootfs as partition 2. Direct
-  boot does not need it; `nix run .#boot-image` builds it on demand;
+* the self-bootable image (`packages.bootImage`) is another 661 MiB in the
+  default layout: 1 MiB reserved for Limine stage 2 before p1, a dynamically
+  sized FAT32 boot partition (minimum 64 MiB; 64 MiB in the default build) and
+  the same 596 MiB ext2 rootfs as partition 2. Direct boot does not need it;
+  `nix run .#boot-image` builds it on demand;
 * every state disk is a separate `512 MiB` ext2 file under the working
   directory — sparse, so it only costs what was actually written. Delete it and
   it comes back on the next run;
@@ -81,9 +83,12 @@ substituted instead of built. What happens on the first run, in order:
    image), plus `packages.system`, the sixos configuration they boot. Image mode
    also builds `packages.bootImage`, which carries the same artifacts plus
    Limine and the rootfs as a raw disk;
-2. the launcher creates `${DICTYONOS_WORKDIR:-$PWD/.dictyonos-vm}/` and, because
-   no state disk exists yet, a fresh `512 MiB` ext2 disk at `state.ext2` inside
-   it;
+2. before touching the state disk, the launcher fails fast if
+   `SSH_BIND:SSH_PORT` is already in use (default `127.0.0.1:2222`; `SSH_BIND`
+   takes an IPv4 address or hostname, rejects IPv6 literals, and `0.0.0.0`
+   binds all host interfaces while probes still connect to `127.0.0.1`); then it
+   creates `${DICTYONOS_WORKDIR:-$PWD/.dictyonos-vm}/` and, because no state disk
+   exists yet, a fresh `512 MiB` ext2 disk at `state.ext2` inside it;
 3. it generates a throwaway ed25519 keypair there and hands the public half to
    the guest on the kernel command line in direct mode, so `ssh` works on the
    first boot without any provisioning step. Image mode has no host-supplied
@@ -135,10 +140,13 @@ AUTO=1 nix run .#boot-image                                  # acceptance, image
 
 `nix build .#bootImage` leaves the image at `result/dictyonos-bootable.img`;
 `scripts/make-bootable-image.sh` prints its store path (and copies it with
-`-o`). The image is 661 MiB and has a DOS MBR partition table: partition 1
-(64 MiB, FAT32, bootable) holds Limine 12.5.2 (`/boot/limine/limine-bios.sys`),
-`/boot/limine/limine.conf`, a multiboot2 copy of the kernel ELF and the stage-1
-initramfs; partition 2 (596 MiB) is the standard ext2 rootfs. The command line
+`-o`). In the default layout the image is 661 MiB and has a DOS MBR partition
+table: partition 1 starts at 1 MiB and is a FAT32, bootable partition sized
+from the boot payload — 25% headroom plus 8 MiB, rounded up to whole MiB, with a
+64 MiB minimum, so 64 MiB (ending at 65 MiB) in the default build. It holds
+Limine 12.5.2 (`/boot/limine/limine-bios.sys`), `/boot/limine/limine.conf`, a
+multiboot2 copy of the kernel ELF and the stage-1 initramfs; partition 2
+(596 MiB) is the standard ext2 rootfs. The command line
 in `limine.conf` comes from `<configuration>/boot/kernel-params` with
 `root=/dev/vda` rewritten to `root=/dev/vda2`. It has two entries,
 `dictyonos (nextboot)` (the default) and `dictyonos (prevboot, rollback)`, which
@@ -152,7 +160,10 @@ loads the kernel/initramfs and stage1 mounts `/dev/vda2` as the read-only root.
 Because the command line is baked into the image, `CMDLINE` is ignored in image
 mode (the launcher warns), and the launcher seeds its throwaway SSH public key
 into `/root/.ssh/authorized_keys` on the state disk with `debugfs` before boot
-instead of passing it on the command line.
+instead of passing it on the command line. Both that seeding and `sshRun` in
+direct mode write a single managed line tagged `dictyonos-managed` (legacy
+`dictyonos` lines are replaced), preserve user-installed keys, and leave
+`authorized_keys` at mode 0600.
 
 The kernel copy in the image is patched by `scripts/patch-boot-kernel.py`
 (`e_machine` restored to EM_X86_64, multiboot2 header rewritten to request a
@@ -166,6 +177,10 @@ DICTYONOS_BOOT_IMAGE=/path/to/dictyonos-bootable.img ./scripts/run-vm.sh
 
 The image is raw (not compressed); compress it to distribute, e.g.
 `zstd -19 dictyonos-bootable.img` into `dictyonos-bootable.img.zst`.
+`./scripts/smoke-bundle.sh` accepts a bare bundle directory, a qemu
+`.tar.zst`/`.tar.gz` archive, or this bootable image as `.img`/`.raw` (with
+`.zst`), boots exactly the supplied artifact, checks ssh and self-poweroff, and
+the release workflow runs it on both published artifacts before publishing.
 
 ## Profiles: minimal, standard and dev
 
@@ -312,20 +327,25 @@ dictyonos-switch "$NEW"
 ```
 
 `dictyonos-switch` writes `/nix/var/nix/profiles/nextboot` (on the state disk),
-keeps whatever was selected before as `prevboot`, and commits with `sync -f
-/var` itself, so the choice survives even if the machine goes away before the
-next `state-sync` tick. It refuses anything that is not a sixos configuration
-(no `boot/init`) or outside `/nix/store`, because a path that will not exist on
-the next boot is not a choice.
+records a rollback target as `prevboot` (the confirmed `booted-generation` if
+one exists, otherwise the running `/run/current-system`, otherwise the current
+`nextboot`), resets `boot-attempts`/`boot-attempts-for`, and commits with
+`sync -f /var` itself, so the choice survives even if the machine goes away
+before the next `state-sync` tick. It refuses anything outside `/nix/store`,
+containing `..`, or lacking `boot/init` or an executable `bin/activate`, because
+a path that will not exist or cannot activate on the next boot is not a choice.
 
-Boot order, from `stage1-init.sh`: `prevboot` when the command line
-carries `dictyonos.rollback=1`, then `nextboot`, then `configuration=` from the
-command line; `booted-generation` and `boot-attempts` in `/var/lib/dictyonos` add
-the automatic fallback described under "Rolling back". A candidate whose
-directory is really gone from the merged `/nix/store` is skipped with a message
-instead of stopping the boot — but a path kept in the state disk's upper layer
-is not gone, which is why clearing `nextboot` matters when what you want is the
-new image.
+Boot order, from `stage1-init.sh`: with `dictyonos.rollback=1` it tries
+`prevboot`, then the confirmed `booted-generation`, then `nextboot`, then
+`configuration=` from the command line; otherwise it takes `nextboot` when
+usable and falls back to `configuration=`. A path is usable only when it is
+under `/nix/store`, contains no `..`, and has both `boot/init` and an executable
+`bin/activate`. `booted-generation`, `boot-attempts`, `boot-attempts-for` and
+`boot-candidate` in `/var/lib/dictyonos` add the automatic fallback described
+under "Rolling back". A candidate whose directory is really gone from the merged
+`/nix/store` is skipped with a message instead of stopping the boot — but a path
+kept in the state disk's upper layer is not gone, which is why clearing
+`nextboot` matters when what you want is the new image.
 
 ## Rolling back
 
@@ -355,57 +375,84 @@ ends in `dictyonos.rollback=1`. In an interactive image-mode run
 (`ROLLBACK=1` without `AUTO=1`) the launcher prints a reminder instead of
 typing for you; pick that entry in the Limine menu during its 5-second timeout.
 
-`dictyonos.rollback=1` makes stage 1 try `prevboot` first, then `nextboot`, then
-the command line's `configuration=` (in image mode that is the `configuration=`
-baked into `limine.conf`). `prevboot` is the `nextboot` that
-`dictyonos-switch` recorded last time, so exactly one step back is kept — and it
-only exists after a switch. On a fresh state disk stage 1 seeds `nextboot` from
-the image and leaves `prevboot` alone, so `ROLLBACK=1` there is a no-op that
-simply boots `nextboot`. The manual flag takes priority over the boot guard and
-does not consult `boot-attempts`; the `boot-confirm` oneshot still runs afterwards
-and records the booted generation.
+`dictyonos.rollback=1` makes stage 1 try `prevboot` first, then the confirmed
+`booted-generation`, then `nextboot`, then the command line's `configuration=`
+(in image mode that is the `configuration=` baked into `limine.conf`).
+`dictyonos-switch` records the confirmed `booted-generation` as `prevboot` when
+it has one (otherwise the running or current generation), so one step back is
+kept — and it only exists after a switch. On a fresh state disk stage 1 seeds
+`nextboot` from the image and leaves `prevboot` alone, so `ROLLBACK=1` there is a
+no-op that simply boots `nextboot`. The manual flag takes priority over the boot
+guard and does not consult or change `boot-attempts`; the `boot-confirm` oneshot
+still runs afterwards and records whichever generation was selected.
 
 ### Automatic rollback
 
-The state disk carries three small files in `/var/lib/dictyonos`:
-`booted-generation` (the configuration whose boot was confirmed),
-`boot-attempts` (how many times a selected candidate generation has been started
-without a confirmation) and `boot-candidate` (the path stage1 selected this
-boot). Stage1 selects `nextboot` when it is usable, otherwise the command-line
-`configuration=`; that path is the candidate. A `boot-confirm` oneshot runs
-after `state-sync`, `lix-daemon` and `ssh` have started (and after a
-`nix eval --expr '1 + 1'` check when the configuration carries Lix); it records
-the selected candidate from `boot-candidate` in `booted-generation` and resets
-`boot-attempts` to 0.
+After a confirmed boot the state disk carries three small files in
+`/var/lib/dictyonos`: `booted-generation` (the configuration whose boot was
+confirmed, written by `boot-confirm`), `boot-attempts` (how many times the
+selected candidate generation has been started without a confirmation; 0 once
+confirmed) and `boot-candidate` (the path stage1 selected this boot). A fourth
+file, `boot-attempts-for` (the candidate a non-zero count belongs to), is
+transient: stage1 writes it only while an unconfirmed candidate is being tried,
+and it is removed when the count is cleared (by stage1's rollback path,
+`dictyonos-switch`, or `boot-confirm`), so a healthy confirmed system does not
+keep it. Stage1 selects `nextboot` when it is usable, otherwise the
+command-line `configuration=`; that path is the candidate. A confirmed
+candidate (matching `booted-generation`) is never counted and resets any
+leftover count; when the candidate differs from `boot-attempts-for` with a
+non-zero count, stage1 resets the count before interpreting it.
+
+A `boot-confirm` oneshot is ordered after `state-sync`, `lix-daemon` and `ssh`.
+It reads `boot-candidate` (falling back to `/run/current-system` if missing),
+validates the path (`/nix/store`, no `..`, `boot/init`, executable
+`bin/activate`) and that `/run/current-system` exists, then confirms only once
+the dependencies are ready: `state-sync` is up; when Lix is present it waits up
+to 30 s for `lix-daemon` to be up with its socket and answer `nix store ping
+--store daemon` (5 s timeout), then runs `nix eval --expr '1 + 1'` under a 10 s
+timeout and expects `2`; when ssh is present, `sshRun` writes
+`/run/dropbear.ready` atomically after host-key setup and the IPv4 wait, and
+`boot-confirm` waits up to 120 s for that marker, the `ssh` service up, a
+process named `dropbear`, and a loopback TCP banner beginning `SSH-2.0-`. The
+oneshot's `timeout-up` is 180 s (30 + 10 + 120). It then records the selected
+candidate from `boot-candidate` in `booted-generation`, resets `boot-attempts`
+to 0, removes `boot-attempts-for`, and commits `/var`.
 
 Stage1 gives an unconfirmed candidate one attempt: it writes `boot-attempts=1`
-before handing off. If that boot never reaches the confirmation stage, the next
-boot sees `boot-attempts=1` and the candidate still different from
-`booted-generation`, logs `boot-attempts: rolling back to prevboot`, rewrites
-`nextboot` to `prevboot` and boots it; that boot then confirms and resets the
-counter. A candidate that already matches `booted-generation` is never counted,
-so an ordinary reboot after a successful boot cannot trigger a rollback.
-Automatic rollback happens on the boot after ONE unconfirmed attempt, not after
-two failed boots.
+and `boot-attempts-for=<candidate>` atomically before handing off. If that boot
+never reaches the confirmation stage, the next boot sees `boot-attempts=1` and
+the candidate still different from `booted-generation`, logs `boot-attempts:
+rolling back to prevboot`, and falls back to `prevboot`; if `prevboot` is
+missing or unusable it tries the confirmed `booted-generation`, then the
+command-line `configuration=`. Before clearing the count it atomically rewrites
+`nextboot` to the fallback, so a power loss in between cannot leave the broken
+generation selected with a zero count; if that rewrite fails the count is kept
+and the rollback is retried on the following boot. If no usable fallback
+distinct from the candidate exists, stage1 keeps retrying the candidate with a
+log line saying so. Automatic rollback happens on the boot after ONE unconfirmed
+attempt, not after two failed boots.
 
-A fresh state disk has no `prevboot`, so if its first boot is never confirmed
-there is nothing to fall back to and stage1 keeps retrying the candidate (with a
-log line saying so). The guard only knows what the confirmation stage reports:
-a generation that reaches `boot-confirm` and then has a service fail later is
-already recorded as booted.
+A fresh state disk has no `prevboot` and no confirmed `booted-generation`; if
+its first boot's candidate is already the image's own configuration there is no
+distinct fallback, so stage1 keeps retrying it. The guard only knows what the
+confirmation stage reports: a generation that reaches `boot-confirm` and then
+has a service fail later is already recorded as booted.
 
 `AUTO=1 GUARD=1 nix run` (or `AUTO=1 GUARD=1 nix run .#boot-image`) runs the
 regression: it confirms a good generation, copies the running configuration to
 `/nix/store/dictyonos-broken-generation` with a `bin/activate` that exits 1
 before s6-rc, switches `nextboot` to it, boots it once (expecting attempt 1 and
 no confirmation), then boots again and requires the automatic fallback to
-`prevboot`, the rewrite of `nextboot`, a passing ssh check and `BOOT-GUARD-OK`.
+`prevboot`, the rewrite of `nextboot` before the count is cleared, a passing
+ssh check, `BOOT-GUARD-OK`, and a final state of `boot-attempts=0` with both
+`booted-generation` and `nextboot` naming the good generation.
 
-What the guard cannot do: fall back when there is no `prevboot` (a fresh state
-disk), or notice a failure after `boot-confirm` has already recorded the
-generation as booted. Both cases are listed under the known limitations in
-[README.md](../README.md); the manual `dictyonos.rollback=1` path above remains
-available.
+What the guard cannot do: fall back when there is no usable fallback other than
+the candidate (a fresh state disk with no `prevboot` or confirmed
+`booted-generation`), or notice a failure after `boot-confirm` has already
+recorded the generation as booted. Both cases are listed under the known
+limitations in [README.md](../README.md); the manual `dictyonos.rollback=1` path
+above remains available.
 
 ## When it does not boot
 
@@ -418,8 +465,8 @@ The failure modes are specific, and so are the ways out.
 | `no state disk; /var will be a tmpfs` | `/dev/vdb` is absent or unreadable | the machine boots but nothing persists; check the state disk path and permissions |
 | `warning: could not mount an overlay on /nix/store; the store stays read-only` | the overlay's upper layer could not be set up | the machine boots as a read-only appliance; rebuild the state disk with `EPHEMERAL=1` |
 | the next boot does not reach s6 after a switch | the recorded generation does not start | with a usable `prevboot`, the following boot falls back automatically (`boot-attempts: rolling back to prevboot`); for a one-boot manual choice run `ROLLBACK=1 nix run`, i.e. `dictyonos.rollback=1` on the command line |
-| `127.0.0.1:2222 is already in use` | another VM still holds the port | stop it, or `SSH_PORT=2200 nix run` |
-| ssh is refused, but the serial console works | dropbear is up but bound to loopback only, or the key is not the generated one | pass `-i .dictyonos-vm/id_ed25519`; in image mode the launcher rewrites `/root/.ssh/authorized_keys` on the state disk before boot, so rerun the image-mode launcher; `NET=0` skips the host-side port forward and key injection |
+| `127.0.0.1:2222 is already in use` | another VM still holds the port on `SSH_BIND` | stop it, or `SSH_PORT=2200 nix run`; `SSH_BIND` defaults to `127.0.0.1`, takes an IPv4 address or hostname (IPv6 literals are rejected), and `SSH_BIND=0.0.0.0` binds all host interfaces while the port check and probes still use `127.0.0.1` |
+| ssh is refused, but the serial console works | dropbear is bound to loopback only (no IPv4 address after 60 s, so the forwarded port cannot reach it), or the key is not the generated one | pass `-i .dictyonos-vm/id_ed25519`; in image mode the launcher rewrites `/root/.ssh/authorized_keys` on the state disk before boot, so rerun the image-mode launcher; `NET=0` skips the host-side port forward and key injection |
 | the run stops at `TIMEOUT` | the wall clock ran out — it is not a hang detector | `TIMEOUT=1800` for interactive work, `loglevel=info` in `CMDLINE` for Asterinas' per-syscall trace |
 
 There is **no dedicated rescue mode** — no single-user target, no installer to
@@ -460,8 +507,9 @@ following hold:
 * boot 2 reports `handing off to /nix/store/dictyonos-generation-2/boot/init
   (from nextboot)` — the state disk's profile, not the command line, chose the
   configuration;
-* both boots log `boot-confirm: confirmed ...` after ssh, `state-sync` and
-  `lix-daemon` are up, and boot 2 records `/nix/store/dictyonos-generation-2`.
+* both boots log `boot-confirm: confirmed ...` after the `state-sync` service,
+  the `lix-daemon` ping/eval checks and the dropbear SSH banner check pass, and
+  boot 2 records `/nix/store/dictyonos-generation-2`.
 
 The `e2fsck -fn` output in `serial.host.log` is *recorded*, not asserted: per
 gotcha 14 it reports xattr and bitmap damage on every run, which is expected and
@@ -505,8 +553,9 @@ automatically. CI uploads its `serial-guard-*.log` transcripts with the others.
   inside QEMU (see README "Why not ownerboot / kexec?");
 * `aarch64`, and any platform the acceptance does not exercise;
 * multi-user, passwords, or account management;
-* hot switching, automatic rollback when there is no confirmed `prevboot`, and
-  rescue tooling beyond the shells on the serial console;
+* hot switching, automatic rollback when there is no usable fallback
+  (`prevboot`, confirmed `booted-generation` or a distinct command-line
+  configuration), and rescue tooling beyond the shells on the serial console;
 * repairing the state disk with `e2fsck` (see gotcha 14).
 
 Where the behaviour above is implemented, for when the document and the code

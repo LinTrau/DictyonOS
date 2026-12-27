@@ -110,7 +110,8 @@
         "infuse": "infuse",
         "nixpkgs-lix": "nixpkgs-lix",
         "nixpkgs-sixos": "nixpkgs-sixos",
-        "sixos": "sixos"
+        "sixos": "sixos",
+        "yants": "yants"
       }
     },
     "rust-overlay": {
@@ -149,6 +150,23 @@
         "rev": "26c564b4b4c1957259b065636e71f4ef87da0295",
         "type": "git",
         "url": "https://codeberg.org/amjoseph/sixos"
+      }
+    },
+    "yants": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1643645513,
+        "narHash": "sha256-cc2COZxx41tX7YKSml6lBTBf3Cd6m8VsSIkmSYrNUfE=",
+        "owner": "tvl-fyi",
+        "repo": "depot",
+        "rev": "aa122cbae78ce97d60c0c98ba14df753d97e40b1",
+        "type": "github"
+      },
+      "original": {
+        "owner": "tvl-fyi",
+        "repo": "depot",
+        "rev": "aa122cbae78ce97d60c0c98ba14df753d97e40b1",
+        "type": "github"
       }
     }
   },

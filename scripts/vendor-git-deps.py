@@ -13,7 +13,9 @@ dependencies removes git from the resolution graph entirely, which is both
 offline-safe and lockfile-free.
 
 The vendored directories are exactly the revisions the lockfile pins, so the
-rewrite is semantics-preserving.
+rewrite is semantics-preserving. Renamed dependencies
+(`alias = { package = "name", git = ... }`) are matched by their package name,
+and multi-line tables with rev/tag/branch as the last item are handled.
 """
 import os
 import re
@@ -73,16 +75,31 @@ def rewrite(text, crates, path_root=None):
     spans = list(dependency_blocks(text))
     out = text
     rewritten = []
+    # Each key is matched with a left boundary so `some_git`, `some_rev` or
+    # `package_name` are never mistaken for `git`, `rev` or `package`.
+    # Whitespace classes include newlines: a dependency table may span lines
+    # and rev/tag/branch may be the last item without a trailing comma.
+    git_item = r'(?<![A-Za-z0-9_-])git[ \t]*=[ \t]*"([^"]*)"'
+    package_item = r'(?<![A-Za-z0-9_-])package[ \t]*=[ \t]*"([^"]*)"'
+    rev_item = r'(?<![A-Za-z0-9_-])(?:rev|tag|branch)[ \t]*=[ \t]*"[^"]*"'
     # Walk backwards so earlier spans keep their offsets.
     for dep_name, start, end in reversed(spans):
         block = out[start:end]
-        git = re.search(r'git[ \t]*=[ \t]*"([^"]*)"', block)
+        git = re.search(git_item, block)
         if not git:
             continue
         repo_name = git.group(1).rstrip("/").rsplit("/", 1)[-1]
         if repo_name.endswith(".git"):
             repo_name = repo_name[:-4]
-        name = dep_name if dep_name in crates else repo_name
+        package = re.search(package_item, block)
+        if package:
+            # Renamed dependency: `alias = { package = "real", git = ... }`
+            # is vendored under the package name, not the alias.
+            name = package.group(1)
+        elif dep_name in crates:
+            name = dep_name
+        else:
+            name = repo_name
         if name not in crates:
             continue
         target = crates[name]
@@ -90,10 +107,12 @@ def rewrite(text, crates, path_root=None):
             # Caller keeps its own (writable, patched) copy of each crate; use the
             # same directory name under that root.
             target = os.path.join(path_root, os.path.basename(target))
-        block = re.sub(r'git[ \t]*=[ \t]*"[^"]*"', 'path = "%s"' % target, block)
-        # Strip rev/tag/branch whether it sits after or before git = "...".
-        block = re.sub(r',[ \t]*(rev|tag|branch)[ \t]*=[ \t]*"[^"]*"', "", block)
-        block = re.sub(r'(rev|tag|branch)[ \t]*=[ \t]*"[^"]*"[ \t]*,[ \t]*', "", block)
+        block = re.sub(git_item, lambda _m: 'path = "%s"' % target, block, count=1)
+        # Strip rev/tag/branch whether it sits before or after git = "...",
+        # single- or multi-line, and whether it is the last item (no trailing
+        # comma) or not.
+        block = re.sub(r',[ \t\r\n]*' + rev_item, "", block)
+        block = re.sub(rev_item + r'[ \t\r\n]*,[ \t\r\n]*', "", block)
         out = out[:start] + block + out[end:]
         rewritten.append(name)
     return out, sorted(rewritten)

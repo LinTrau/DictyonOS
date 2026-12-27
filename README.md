@@ -130,10 +130,14 @@ Asterinas kernel
   |  mount -t ext2 -o rw /dev/vdb -> /var        the writable state disk
   |  bind /var/nix-var over /nix/var             nextboot/prevboot live there
   |  overlay /nix/store: lower = vda, upper = /var/nix-store-upper
-  |  read /var/lib/dictyonos: booted-generation, boot-attempts (boot guard)
-  |  pick a configuration: prevboot if dictyonos.rollback=1, then nextboot,
-  |    then configuration= from /proc/cmdline. An unconfirmed candidate gets
-  |    one attempt; the next boot falls back to prevboot and rewrites nextboot
+  |  read /var/lib/dictyonos: booted-generation, boot-attempts,
+  |    boot-attempts-for, boot-candidate (boot guard)
+  |  pick a configuration: with dictyonos.rollback=1 prevboot, then
+  |    booted-generation, then nextboot; otherwise nextboot if usable, else
+  |    configuration= from /proc/cmdline (usable = /nix/store, no .., boot/init,
+  |    executable bin/activate). An unconfirmed candidate gets one attempt; the next boot
+  |    falls back prevboot -> booted-generation -> configuration=, rewriting
+  |    nextboot before clearing the attempt
   |  record the chosen generation in boot-candidate; export init= and
   |    configuration= so rc.init activates it
   |  mount --move /proc /sys /dev into /sysroot
@@ -180,7 +184,7 @@ scripts/make-bootable-image.sh builds packages.bootImage and prints the image pa
 scripts/patch-boot-kernel.py   patches the kernel copy embedded in that image for Limine
 scripts/dictyonos-switch       records which configuration the next boot starts
 scripts/merge-cargo-locks.py   merges the three Cargo.lock files the build needs
-scripts/vendor-git-deps.py     rewrites asterinas git dependencies into path deps
+scripts/vendor-git-deps.py     rewrites vendored git dependencies into path deps
 ```
 
 ## Quick start
@@ -242,7 +246,7 @@ nix build --no-link --print-out-paths --expr 'derivation { name = "hi";
 | `packages.system-minimal` / `packages.system-dev` | the sixos configurations behind those two profiles |
 | `packages.system` | the sixos top-level configuration derivation |
 | `packages.initramfs` | the stage-1 `initramfs.cpio.gz` |
-| `packages.bootImage` | the 661 MiB raw disk image: MBR, FAT32 boot partition with Limine + multiboot2 kernel copy + initrd, and the ext2 rootfs as partition 2 |
+| `packages.bootImage` | the 661 MiB default raw disk image: MBR, a dynamically sized FAT32 boot partition (minimum 64 MiB; 64 MiB in the default build) with Limine + multiboot2 kernel copy + initrd, and the ext2 rootfs as partition 2 |
 | `apps.default` | one-shot QEMU launcher |
 | `apps.boot-image` | the same launcher in image mode: attaches the image instead of passing `-kernel`/`-initrd`/`-append` |
 | `devShells.kernel` | the Asterinas toolchain (Rust nightly + OSDK prerequisites) |
@@ -269,9 +273,9 @@ Useful environment variables: `DICTYONOS_KERNEL_ELF`, `DICTYONOS_ROOTFS`,
 `DICTYONOS_INITRAMFS`, `DICTYONOS_CONFIG`, `DICTYONOS_STATE`,
 `DICTYONOS_WORKDIR`, `DICTYONOS_BOOT_IMAGE` (alias `IMAGE`), `CMDLINE`, `NET`, `MEM`, `SMP`, `CPU`,
 `TIMEOUT`, `QEMU_BIN`, `ENABLE_KVM`, `AUTO`, `AUTO_WAIT`, `BOOT2`, `GUARD`,
-`GUARD_FAIL_WAIT`, `GUARD_BROKEN_SETTLE`, `STEP_WAIT`, `HALT_WAIT`,
+`GUARD_FAIL_WAIT`, `GUARD_BROKEN_SETTLE`, `STEP_WAIT`, `HALT_WAIT`, `EPHEMERAL`, `ROLLBACK`,
 `SERIAL_LOG`, `SERIAL_LOG_BOOT2`, `SERIAL_LOG_HOST`, `SERIAL_LOG_GUARD_SETUP`,
-`SERIAL_LOG_GUARD_BROKEN`, `SERIAL_LOG_GUARD_ROLLBACK`, `SSH_KEY`, `SSH_PORT`, `SSH_WAIT`.
+`SERIAL_LOG_GUARD_BROKEN`, `SERIAL_LOG_GUARD_ROLLBACK`, `SSH_KEY`, `SSH_PORT`, `SSH_BIND`, `SSH_WAIT`.
 
 `CMDLINE` is handy for debugging: appending `loglevel=info` to it restores
 Asterinas' per-syscall trace. It applies to direct boot only; image mode prints
@@ -284,12 +288,26 @@ the launcher choose the `dictyonos (prevboot, rollback)` Limine menu entry
 line. In an interactive image-mode run, pick that entry in the Limine menu
 yourself within its 5-second timeout.
 
+`SSH_BIND` (default `127.0.0.1`) is the host address QEMU's user-mode port
+forward binds and the address every host-side probe (port check, ssh,
+`ssh-keyscan`, shutdown check) connects to, so the guest's root SSH is not
+exposed to the LAN by default. It takes an IPv4 address or hostname; IPv6
+literals are rejected. `SSH_BIND=0.0.0.0` binds all host interfaces while the
+probes still connect to `127.0.0.1`. When `NET` is not 0 the port-in-use check
+runs before the state disk is created or wiped (and before image mode seeds a
+key), so a conflict cannot damage an existing state disk. In direct mode,
+`ROLLBACK=1` is shorthand that appends `dictyonos.rollback=1` to the
+launcher-built command line.
+
 ### The two disks
 
 `/dev/vda` is the system image, attached with `readonly=on`. In direct mode it
-is the whole ext2 rootfs; in image mode it is the raw disk image, with a 64 MiB
-FAT32 boot partition (p1) and the ext2 rootfs as partition 2 (p2), and stage1
-mounts whichever device `root=` names (`/dev/vda` direct, `/dev/vda2` image).
+is the whole ext2 rootfs; in image mode it is the raw disk image, with a FAT32
+boot partition (p1, starting at 1 MiB) sized from the boot payload — 25%
+headroom plus 8 MiB, rounded up to whole MiB, with a 64 MiB minimum, so it is
+64 MiB in the default build and p1 ends at 65 MiB — and the ext2 rootfs as
+partition 2 (p2), and stage1 mounts whichever device `root=` names (`/dev/vda`
+direct, `/dev/vda2` image).
 It is a content-addressed, shareable artifact, so ideally nothing writes to it. One
 directory cannot avoid being written to, though: `/nix/store` is where Lix puts
 everything it builds or fetches, and a store that cannot be written to makes the
@@ -321,7 +339,11 @@ line is how stage1 finds it. A state disk can carry another choice: stage1 reads
 back to the command line, so a configuration recorded there decides the next
 boot.
 
-`dictyonos-switch` records one and keeps whatever was selected before:
+`dictyonos-switch` records one and picks a rollback target: the confirmed
+`booted-generation` if there is one, otherwise the running
+`/run/current-system`, otherwise the current `nextboot`. It also resets
+`boot-attempts` (and removes `boot-attempts-for`) so the new choice starts
+with a clean attempt:
 
 ```sh
 dictyonos-switch /nix/store/<new-configuration>
@@ -329,47 +351,71 @@ dictyonos-switch /nix/store/<new-configuration>
 # go back : boot with dictyonos.rollback=1 (/nix/store/<previous>)
 ```
 
-Booting with `dictyonos.rollback=1` starts `prevboot` instead. In practice that
-means handing the whole command line to the launcher, because it is the launcher
-that writes it:
+Booting with `dictyonos.rollback=1` starts `prevboot` instead (falling back to
+`booted-generation`, then `nextboot`, then the command-line configuration if
+`prevboot` is unusable). In practice that means handing the whole command line
+to the launcher, because it is the launcher that writes it:
 
 ```sh
 CONFIG="$(nix build --no-link --print-out-paths .#system)"
 CMDLINE="$(cat "$CONFIG/boot/kernel-params") dictyonos.rollback=1" nix run
 ```
 
-A candidate is used only when the path really exists under `/nix/store`, so a
-profile left behind by a different image falls through to the command line
-instead of stopping the boot. The switch is not hot: nothing restarts now, and
-the machine keeps running what it booted until it is rebooted.
+A candidate is usable only when it is a path under `/nix/store`, contains no
+`..`, and has `boot/init` and an executable `bin/activate`, so a profile left
+behind by a different image falls through instead of stopping the boot. The
+switch is not hot: nothing restarts now, and the machine keeps running what it
+booted until it is rebooted.
 
 Automatic rollback is built on files in `/var/lib/dictyonos` on the state disk:
 `booted-generation` names the configuration whose boot was confirmed,
 `boot-attempts` counts how many times a selected candidate generation has been
-started without a confirmation, and `boot-candidate` is the path stage1
-selected for the current boot. Stage1's candidate is `nextboot` when that
-profile is usable, otherwise the `configuration=` from the command line. The
-`boot-confirm` oneshot is ordered after `state-sync`, `lix-daemon` and `ssh`,
-and evaluates `1 + 1` with Lix when the configuration carries it; once those
-have started it records the selected candidate in `booted-generation` and
-resets `boot-attempts` to 0. A candidate that matches `booted-generation` is
-already confirmed and is never counted. Otherwise the candidate gets one
-attempt: stage1 persists `boot-attempts=1` before handing off. If that boot
+started without a confirmation, `boot-attempts-for` records which candidate
+that count belongs to, and `boot-candidate` is the path stage1 selected for the
+current boot. Stage1's candidate is `nextboot` when that profile is usable,
+otherwise the `configuration=` from the command line. A confirmed candidate
+(matching `booted-generation`) is never counted and resets any leftover count.
+When the candidate differs from `boot-attempts-for` with a non-zero count,
+stage1 resets the count before interpreting it. Otherwise the candidate gets
+one attempt: stage1 persists `boot-attempts=1` and
+`boot-attempts-for=<candidate>` atomically before handing off. If that boot
 never reaches `boot-confirm`, the following boot sees the still-unconfirmed
-candidate and the count, falls back to `prevboot`, logs
-`boot-attempts: rolling back to prevboot`, and rewrites `nextboot` to
-`prevboot` so the broken generation is not retried. Automatic rollback
-therefore happens on the boot after ONE unconfirmed attempt, not after two
-failed boots. A fresh state disk has no `prevboot`; if its first boot is not
-confirmed there is nothing to fall back to, so stage1 keeps retrying the
-candidate and logs that.
+candidate and its count, logs `boot-attempts: rolling back to prevboot`, and
+falls back to `prevboot`; if `prevboot` is missing or unusable it tries the
+confirmed `booted-generation`, then the `configuration=` from the kernel
+command line (in image mode the image's own configuration). Before clearing
+`boot-attempts` it atomically rewrites `nextboot` to the fallback, so a power
+loss in between cannot leave the broken generation selected with a zero count;
+if that rewrite fails the count is kept and the rollback is retried next boot.
+If no usable fallback distinct from the candidate exists (for example a fresh
+state disk whose candidate is already the image's configuration), stage1 keeps
+retrying the candidate and logs that. Automatic rollback therefore happens on
+the boot after ONE unconfirmed attempt, not after two failed boots.
 
-`dictyonos.rollback=1` still works and takes priority: it boots `prevboot`
-without consulting the guard, and the confirmation oneshot then records
-`prevboot` as the booted generation. Stage1 writes the chosen path to
-`boot-candidate` and exports `init` and `configuration` before `switch_root`, so
-s6-linux-init's `/run/boot` environment dump makes `rc.init` activate the
-selected configuration rather than the one baked into the kernel command line.
+`boot-confirm` is a oneshot ordered after `state-sync`, `lix-daemon` and `ssh`.
+It reads `boot-candidate` (falling back to `/run/current-system` if missing),
+validates it (`/nix/store` path, no `..`, `boot/init`, executable
+`bin/activate`) and that `/run/current-system` exists, then confirms only
+after the dependencies are actually ready: `state-sync` is up; when Lix is
+present it waits up to 30 s for `lix-daemon` to be up with its socket and
+answer `nix store ping --store daemon` (5 s timeout), then runs
+`nix eval --expr '1 + 1'` under a 10 s timeout and expects `2`; when ssh is
+present `sshRun` writes `/run/dropbear.ready` atomically after host-key setup
+and the IPv4 wait, and `boot-confirm` waits up to 120 s for that marker, the
+`ssh` service up, a process named `dropbear`, and a loopback TCP banner
+beginning `SSH-2.0-`. The whole oneshot has a 180 s `timeout-up` budget
+(30 + 10 + 120). Once those pass it records the candidate in
+`booted-generation`, resets `boot-attempts` to 0, removes `boot-attempts-for`,
+and commits `/var`.
+
+`dictyonos.rollback=1` still works and takes priority: it boots `prevboot`,
+then the confirmed `booted-generation`, then `nextboot`, then the
+`configuration=` from the command line, without consulting the guard, and the
+confirmation oneshot records whichever was selected as the booted generation.
+Stage1 writes the chosen path to `boot-candidate` and exports `init` and
+`configuration` before `switch_root`, so s6-linux-init's `/run/boot`
+environment dump makes `rc.init` activate the selected configuration rather
+than the one baked into the kernel command line.
 
 ### Without flakes
 
@@ -387,17 +433,21 @@ thing into a pure derivation, so a fresh checkout really does build with one
 * **Every dependency is vendored up front.** Asterinas builds itself with
   `-Zbuild-std`, so three lock files matter: `Cargo.lock` from the Asterinas
   tree, `osdk/Cargo.lock`, and rust-src's own `library/Cargo.lock`.
-  `scripts/merge-cargo-locks.py` merges them into one lock file, which
-  `rustPlatform.fetchCargoVendor` turns into a fixed-output derivation
-  (`vendor.nix`), offline `.cargo/config.toml` included.
-* **Asterinas' own git dependencies become path dependencies.**
-  `scripts/vendor-git-deps.py` rewrites the `git = ...` entries that point at
-  `asterinas`-hosted crates into `path = ...` entries inside the vendor tree:
-  cargo refuses to resolve a replaced git source without a lock file, and
-  `cargo-osdk` regenerates its base crate (a fresh workspace, no lock) on every
-  build. Those crates are also the reason for a small `sed`: cargo only passes
-  `--cap-lints=allow` to non-path dependencies, so one
-  `#![deny(missing_docs)]` in `smoltcp` has to be relaxed by hand.
+  `scripts/merge-cargo-locks.py` merges their `[[package]]` blocks into one
+  lock file, de-duplicated on `(name, version, source)` (a workspace-local
+  entry without `source` never shadows an external crate of the same name and
+  version), which `rustPlatform.fetchCargoVendor` turns into a fixed-output
+  derivation (`vendor.nix`), offline `.cargo/config.toml` included.
+* **Git dependencies become path dependencies.** `scripts/vendor-git-deps.py`
+  rewrites any `git = ...` dependency in `Cargo.toml` whose crate is present
+  in the vendor tree (`source-git-*` directories) into a `path = ...` entry:
+  it matches renamed dependencies by their `package = "..."` name, and handles
+  multi-line tables with `rev`/`tag`/`branch` anywhere, including as the last
+  item, stripping that pin. Cargo refuses to resolve a replaced git source
+  without a lock file, and `cargo-osdk` regenerates its base crate (a fresh
+  workspace, no lock) on every build. Those vendored crates are also why
+  `kernel.nix` copies them and relaxes any `#![deny(missing_docs)]` (as in
+  `smoltcp`): cargo only passes `--cap-lints=allow` to non-path dependencies.
 * **The build runs in Asterinas' own package set**, with its overlay applied:
   that is what supplies the matching Rust nightly and the prebuilt Linux vDSOs
   the kernel embeds (`VDSO_LIBRARY_DIR`). `OSDK_LOCAL_DEV=1` is set, so
@@ -456,9 +506,14 @@ closure into the image instead of a 20 MB one.
   itself is read-only) with the QEMU user-mode resolver.
 * **`ssh` is public-key only.** The launcher generates a throwaway keypair,
   passes the public half on the kernel command line, and the service writes it
-  to `/root/.ssh/authorized_keys` on the state disk. dropbear runs with
-  `-s`, so password logins are off by construction, and it binds the interface
-  address it discovers (gotcha 8) rather than the wildcard.
+  to `/root/.ssh/authorized_keys` on the state disk; image mode seeds the same
+  file before boot. Both writers (image-mode seeding in the launcher and
+  `sshRun`) leave a single managed line tagged `dictyonos-managed` (legacy
+  `dictyonos` lines are replaced), preserve user-installed keys, and keep
+  `authorized_keys` at mode 0600. dropbear runs with
+  `-s`, so password logins are off by construction; it waits up to 60 s for a
+  routable NIC address, binds that address plus `127.0.0.1:22`, and falls back
+  to loopback only if no address appears (gotcha 8).
 * **Profiles are derived from one composition, not copied.** `default.nix`
   takes `profile = "minimal" | "rootfs" | "dev"`. The `minimal` profile drops
   ssh, DHCP, Lix and iproute2; because sixos' generated `activate`/`nextboot`
@@ -527,8 +582,10 @@ closure into the image instead of a 20 MB one.
    included, so the usual `listen(0.0.0.0:22)` cannot work at all. A plain
    dropbear `-p 22` is worse: it takes the IPv6 wildcard from getaddrinfo, fails
    on `IPV6_V6ONLY` and `bind(::)`, and exits with "No listening ports
-   available" without ever trying IPv4. The `ssh` service therefore waits for
-   the NIC to have a routable address and binds that address.
+   available" without ever trying IPv4. The `ssh` service therefore waits up to
+  60 s for the NIC to have a routable IPv4 address and binds that address plus
+  `127.0.0.1:22` (Asterinas does not hairpin connections to a non-loopback
+  local address), falling back to loopback-only if none appears.
 9. **dropbear validates the login shell through `/etc/shells`.** With the file
    absent glibc's `getusershell(3)` falls back to "/bin/sh,/bin/csh", and
    root's shell in a sixos-generated `passwd` is a store path, so every login is
@@ -655,9 +712,12 @@ error and exits 1 before s6-rc starts, then switches `nextboot` to it. The
 second boot must select the broken generation, count attempt 1 (`boot-attempts:
 booting unconfirmed ... (attempt 1)`), fail before s6 and never run
 `boot-confirm`; the host stops the machine once the failure appears in the
-transcript. The third boot must find `boot-attempts=1`, log `boot-attempts:
-rolling back to prevboot`, rewrite `nextboot` to the good generation, confirm
-that generation, pass ssh and print `BOOT-GUARD-OK`. The transcripts are
+transcript. The third boot must find `boot-attempts=1` with `boot-attempts-for`
+pointing at the broken generation, log `boot-attempts: rolling back to
+prevboot`, rewrite `nextboot` to the good generation before clearing the
+count, confirm that generation, pass ssh and print `BOOT-GUARD-OK`; the final
+state disk must hold `boot-attempts=0` with both `booted-generation` and
+`nextboot` naming the good generation. The transcripts are
 `./serial-guard-setup.log`, `./serial-guard-broken.log`,
 `./serial-guard-rollback.log` and `./serial.host.log`. Those names are
 deterministic defaults: with `SERIAL_LOG` set they are
@@ -676,11 +736,14 @@ in `image-acceptance/` with its own state disk, runs the `GUARD=1` regression in
 `guard-direct/` and `guard-image/`, and uploads the transcripts from all of them
 either way.
 
-A release goes one step further: `./scripts/smoke-bundle.sh` unpacks the
-archive a release attaches, boots *that*, waits for ssh, runs a command in the
-guest and requires the machine to power itself off, and
-[.github/workflows/release.yml](.github/workflows/release.yml) runs it before
-publishing, so a bundle that does not boot is never attached to a tag.
+A release goes one step further: `./scripts/smoke-bundle.sh` accepts the qemu
+archive (unpacked and booted with its `start.sh`) and the zstd-compressed
+bootable image (decompressed and booted in image mode with `run-vm.sh`);
+either way it waits for ssh, runs a command in the guest (`uname`, PID 1 and a
+marker) and requires the machine to power itself off through the launcher.
+[.github/workflows/release.yml](.github/workflows/release.yml) runs it on both
+published bootable artifacts before publishing, so a bundle or image that does
+not boot is never attached to a tag.
 
 Release artifacts can be verified with [docs/VERIFY-RELEASE.md](docs/VERIFY-RELEASE.md):
 `sha256sum -c SHA256SUMS`, then check the keyless cosign signature over
@@ -712,14 +775,16 @@ store paths and source revision with what you rebuilt.
   used only by direct boots does not have that file.
 * **A repairing `e2fsck` would damage the state disk** (gotcha 14). The
   acceptance only ever runs `e2fsck -fn`.
-* **Automatic rollback needs a confirmed predecessor.** The guard works from
-  the state disk: a fresh state disk has no `prevboot`, so a first boot that is
-  not confirmed keeps retrying instead of falling back. A generation that
-  reaches `boot-confirm` is recorded as booted, so a failure after the normal
-  runlevel is confirmed (for example a longrun that dies later) is not
-  detected. `dictyonos.rollback=1` remains available to pick `prevboot` by hand
-  in direct mode, and Limine's `dictyonos (prevboot, rollback)` entry does the
-  same in image mode (`ROLLBACK=1` sends the keystrokes in AUTO mode).
+* **Automatic rollback needs a usable fallback.** The guard works from the
+  state disk: a fresh state disk has no `prevboot` and no confirmed
+  `booted-generation`, so a first boot whose candidate is already the image's
+  configuration has nothing else to fall back to and keeps retrying instead of
+  falling back. A generation that reaches `boot-confirm` is recorded as booted,
+  so a failure after the normal runlevel is confirmed (for example a longrun
+  that dies later) is not detected. `dictyonos.rollback=1` remains available
+  to pick `prevboot` by hand in direct mode, and Limine's `dictyonos (prevboot,
+  rollback)` entry does the same in image mode (`ROLLBACK=1` sends the
+  keystrokes in AUTO mode).
 
 ## License & upstream credits
 

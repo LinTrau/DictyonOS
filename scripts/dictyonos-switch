@@ -27,6 +27,9 @@ if [ "$#" -ne 1 ]; then
 fi
 
 is_valid_cfg() {
+    # A usable sixos configuration: under /nix/store, no '..' traversal,
+    # boot/init, and an executable bin/activate (same rules as usable() in
+    # stage1-init.sh and the boot-confirm validation in default.nix).
     case "$1" in
         /nix/store/*) ;;
         *) return 1 ;;
@@ -36,7 +39,7 @@ is_valid_cfg() {
     esac
     [ -d "$1" ] \
         && { [ -e "$1/boot/init" ] || [ -L "$1/boot/init" ]; } \
-        && { [ -e "$1/bin/activate" ] || [ -L "$1/bin/activate" ]; }
+        && [ -x "$1/bin/activate" ]
 }
 
 new="$1"
@@ -44,7 +47,7 @@ new="$1"
 # machinery has to record a path that still means something on the next boot.
 new="$(readlink -f "$new")"
 if ! is_valid_cfg "$new"; then
-    echo "dictyonos-switch: $new is not a valid sixos configuration under /nix/store (needs boot/init and bin/activate)" >&2
+    echo "dictyonos-switch: $new is not a valid sixos configuration under /nix/store (needs boot/init and an executable bin/activate)" >&2
     exit 1
 fi
 
@@ -62,6 +65,12 @@ put() {
     mv -Tf "$PROFILES/$1.new" "$PROFILES/$1"
 }
 
+sync_state() {
+    # syncfs() on /var is what commits the state disk on Asterinas; fall back
+    # to sync(2) where that fails, and never fail the switch because of it.
+    sync -f /var 2>/dev/null || sync 2>/dev/null || true
+}
+
 # prevboot must name a known-good generation rather than an unconfirmed staging
 # choice: if someone runs A -> B -> C before rebooting, B was never booted, so
 # rolling back C must return to confirmed A instead of untested B.
@@ -74,6 +83,11 @@ elif is_valid_cfg "$current"; then
     fallback="$current"
 fi
 
+# From the first profile write onward, every exit path -- including a failure
+# under set -eu -- must commit the state disk: Asterinas never writes dirty
+# pages back on its own (see README gotcha 11).
+trap sync_state EXIT
+
 if [ -n "$fallback" ] && [ "$fallback" != "$new" ]; then
     put prevboot "$fallback"
 fi
@@ -81,15 +95,27 @@ put nextboot "$new"
 
 # Reset any leftover boot-attempts count from an earlier failed candidate so
 # the newly selected generation gets its own clean attempt on the next boot.
-if mkdir -p "$STATE" 2>/dev/null; then
-    printf '0\n' > "$STATE/boot-attempts.tmp" \
-        && mv -Tf "$STATE/boot-attempts.tmp" "$STATE/boot-attempts"
-    rm -f "$STATE/boot-attempts-for" "$STATE/boot-attempts-for.tmp"
-fi
+# Best-effort only: the switch is already committed in nextboot/prevboot, so
+# a failure here must not abort the script before the sync below.
+reset_attempts() {
+    if mkdir -p "$STATE" 2>/dev/null \
+       && printf '0\n' > "$STATE/boot-attempts.tmp" 2>/dev/null \
+       && mv -Tf "$STATE/boot-attempts.tmp" "$STATE/boot-attempts" 2>/dev/null; then
+        :
+    else
+        echo "dictyonos-switch: warning: could not reset boot-attempts under $STATE" >&2
+        rm -f "$STATE/boot-attempts.tmp" 2>/dev/null || true
+    fi
+    rm -f "$STATE/boot-attempts-for" "$STATE/boot-attempts-for.tmp" 2>/dev/null || true
+}
+reset_attempts || true
 
 # The profiles are on the state disk, and nothing else will commit them:
 # Asterinas never writes dirty pages back on its own (see README gotcha 11).
-sync -f /var 2>/dev/null || sync 2>/dev/null || true
+# The EXIT trap installed before the first put covers error paths; this
+# explicit call commits the normal path before printing the result.
+sync_state
+trap - EXIT
 
 echo "next boot: $new"
 prev_now="$(readlink "$PROFILES/prevboot" 2>/dev/null || true)"

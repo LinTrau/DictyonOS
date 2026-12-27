@@ -106,10 +106,14 @@ Asterinas 内核
   |  mount -t ext2 -o rw /dev/vdb -> /var        可写状态盘
   |  bind /var/nix-var 到 /nix/var               nextboot/prevboot 就住在这里
   |  overlay /nix/store：lower = vda，upper = /var/nix-store-upper
-  |  读 /var/lib/dictyonos：booted-generation、boot-attempts（boot guard）
-  |  选一个 configuration：先看 prevboot（若 dictyonos.rollback=1），
-  |    再看 nextboot，最后才是 /proc/cmdline 的 configuration=。未确认的候选
-  |    只尝试一次；下一次启动会退回 prevboot，并把 nextboot 改指向它
+  |  读 /var/lib/dictyonos：booted-generation、boot-attempts、
+  |    boot-attempts-for、boot-candidate（boot guard）
+  |  选一个 configuration：带 dictyonos.rollback=1 时依次 prevboot、
+  |    booted-generation、nextboot；否则 nextboot 可用就用它，再退回
+  |    /proc/cmdline 的 configuration=（可用 = /nix/store 下、无 ..、有
+  |    boot/init 且 bin/activate 可执行）。未确认的候选只尝试一次；下一次启动按
+  |    prevboot -> booted-generation -> configuration= 回退，并先原子改写
+  |    nextboot 再清计数
   |  把选中的 generation 记进 boot-candidate；导出 init= 和 configuration=，
   |    让 rc.init 激活它
   |  mount --move /proc /sys /dev 进 /sysroot
@@ -152,7 +156,7 @@ scripts/make-bootable-image.sh 构建 packages.bootImage 并打印镜像路径
 scripts/patch-boot-kernel.py   给镜像里那份内核副本打补丁供 Limine 使用
 scripts/dictyonos-switch       记录下一次启动用哪一份 configuration
 scripts/merge-cargo-locks.py   合并构建需要的三个 Cargo.lock
-scripts/vendor-git-deps.py     把 asterinas 的 git 依赖改写成 path 依赖
+scripts/vendor-git-deps.py     把已 vendor 的 git 依赖改写成 path 依赖
 ```
 
 ## 快速开始
@@ -210,7 +214,7 @@ nix build --no-link --print-out-paths --expr 'derivation { name = "hi";
 | `packages.system-minimal` / `packages.system-dev` | 这两个 profile 对应的 sixos configuration |
 | `packages.system` | sixos 顶层 configuration derivation |
 | `packages.initramfs` | stage-1 `initramfs.cpio.gz` |
-| `packages.bootImage` | 661 MiB 原始磁盘镜像：MBR、带 Limine + multiboot2 内核副本 + initrd 的 FAT32 启动分区，以及作为第 2 分区的 ext2 rootfs |
+| `packages.bootImage` | 默认 661 MiB 原始磁盘镜像：MBR、动态调整大小的 FAT32 启动分区（最小 64 MiB，默认构建正好 64 MiB，内含 Limine + multiboot2 内核副本 + initrd），以及作为第 2 分区的 ext2 rootfs |
 | `apps.default` | 一次性 QEMU 启动脚本 |
 | `apps.boot-image` | 同一个启动脚本的镜像模式：挂接镜像，不传 `-kernel`/`-initrd`/`-append` |
 | `devShells.kernel` | Asterinas 工具链（Rust nightly + OSDK 前置依赖） |
@@ -236,8 +240,8 @@ DICTYONOS_BOOT_IMAGE=img ./scripts/run-vm.sh   # 启动已有磁盘镜像
 常用的环境变量：`DICTYONOS_KERNEL_ELF`、`DICTYONOS_ROOTFS`、`DICTYONOS_INITRAMFS`、
 `DICTYONOS_CONFIG`、`DICTYONOS_STATE`、`DICTYONOS_WORKDIR`、`DICTYONOS_BOOT_IMAGE`（别名 `IMAGE`）、`CMDLINE`、`NET`、`MEM`、
 `SMP`、`CPU`、`TIMEOUT`、`QEMU_BIN`、`ENABLE_KVM`、`AUTO`、`AUTO_WAIT`、`BOOT2`、`GUARD`、`GUARD_FAIL_WAIT`、`GUARD_BROKEN_SETTLE`、
-`STEP_WAIT`、`HALT_WAIT`、`SERIAL_LOG`、`SERIAL_LOG_BOOT2`、`SERIAL_LOG_HOST`、`SERIAL_LOG_GUARD_SETUP`、
-`SERIAL_LOG_GUARD_BROKEN`、`SERIAL_LOG_GUARD_ROLLBACK`、`SSH_KEY`、`SSH_PORT`、`SSH_WAIT`。
+`STEP_WAIT`、`HALT_WAIT`、`EPHEMERAL`、`ROLLBACK`、`SERIAL_LOG`、`SERIAL_LOG_BOOT2`、`SERIAL_LOG_HOST`、`SERIAL_LOG_GUARD_SETUP`、
+`SERIAL_LOG_GUARD_BROKEN`、`SERIAL_LOG_GUARD_ROLLBACK`、`SSH_KEY`、`SSH_PORT`、`SSH_BIND`、`SSH_WAIT`。
 
 调试时 `CMDLINE` 很好用：往里追加 `loglevel=info` 就能恢复 Asterinas 的逐系统调用日志。
 它只对直接启动生效；镜像模式会打印警告并忽略它，因为镜像的命令行写在 `limine.conf` 里。
@@ -246,12 +250,21 @@ DICTYONOS_BOOT_IMAGE=img ./scripts/run-vm.sh   # 启动已有磁盘镜像
 `dictyonos (prevboot, rollback)` 这个 Limine 菜单项（第 2 项），而不是往宿主机命令行追加
 `dictyonos.rollback=1`。镜像模式的交互式启动里，请自己在 Limine 菜单的 5 秒超时内选中这一项。
 
+`SSH_BIND`（默认 `127.0.0.1`）是 QEMU 用户态端口转发绑定的宿主地址，也是所有宿主侧探测
+（端口占用检查、ssh、`ssh-keyscan`、停机检查）连接用的地址，因此默认不会把客户机的 root
+SSH 暴露到局域网。它接受 IPv4 地址或主机名，拒绝 IPv6 字面量；`SSH_BIND=0.0.0.0` 会绑定
+宿主所有接口，但探测仍然连 `127.0.0.1`。当 `NET` 不为 0 时，端口占用检查发生在创建或清空
+状态盘之前（也早于镜像模式写入密钥），所以端口冲突不会破坏已有状态盘。直接启动模式下，
+`ROLLBACK=1` 是往启动器命令追加 `dictyonos.rollback=1` 的简写。
+
 ### 两块盘
 
 `/dev/vda` 是系统镜像，以 `readonly=on` 挂上。直接模式下它整块就是 ext2 rootfs；镜像模式下
-它是原始磁盘镜像，带一个 64 MiB 的 FAT32 启动分区（p1）和作为第 2 分区的 ext2 rootfs
-（p2），stage1 按 `root=` 指示挂设备（直接模式 `/dev/vda`，镜像模式 `/dev/vda2`）。它是
-内容寻址、可以共享的产物，理想情况下谁都不该往里写。但有一个目录绕不开：`/nix/store`
+它是原始磁盘镜像，带一个按启动负载动态调整大小的 FAT32 启动分区（p1 从 1 MiB 开始；
+25% 余量加 8 MiB，向上取整到 MiB，最小 64 MiB，所以默认构建是 64 MiB、p1 结束于 65 MiB）
+和作为第 2 分区的 ext2 rootfs（p2），stage1 按 `root=` 指示挂设备（直接模式 `/dev/vda`，
+镜像模式 `/dev/vda2`）。
+它是内容寻址、可以共享的产物，理想情况下谁都不该往里写。但有一个目录绕不开：`/nix/store`
 是 Lix 存放一切构建和下载结果的地方，一个不能写的 store 会让虚拟机退化成只读电器。
 所以 stage1 在那里挂了一层 overlayfs：
 `/dev/vda` 里的 store（镜像模式下是第 2 分区）是下层，`/var/nix-store-upper`（位于下面说的状态盘上）是上层。
@@ -273,7 +286,9 @@ Asterinas 自己从不回写脏页（坑 11），所以有一个小小的 `state
 可以另存一个选择：stage1 在退回命令行之前，会先读 `/nix/var/nix/profiles/nextboot`（它
 在 `/dev/vdb` 上），所以记在那里的 configuration 决定下一次启动。
 
-`dictyonos-switch` 就是用来记它的，同时把之前选中的那份留作 `prevboot`：
+`dictyonos-switch` 就是用来记它的，并挑选回滚目标：有已确认的 `booted-generation` 就取它，
+否则取正在运行的 `/run/current-system`，再否则取当前的 `nextboot`。它还会重置
+`boot-attempts`（并删除 `boot-attempts-for`），让新选择从干净的一次尝试开始：
 
 ```sh
 dictyonos-switch /nix/store/<新的-configuration>
@@ -281,7 +296,8 @@ dictyonos-switch /nix/store/<新的-configuration>
 # go back : boot with dictyonos.rollback=1 (/nix/store/<之前那份>)
 ```
 
-在内核命令行上加 `dictyonos.rollback=1` 启动，就会改从 `prevboot` 起。实际做法是把
+在内核命令行上加 `dictyonos.rollback=1` 启动，就会改从 `prevboot` 起（`prevboot` 不可用时
+依次退回 `booted-generation`、`nextboot`、命令行上的 configuration）。实际做法是把
 整条命令行交给启动器，因为命令行是启动器写进去的：
 
 ```sh
@@ -289,29 +305,44 @@ CONFIG="$(nix build --no-link --print-out-paths .#system)"
 CMDLINE="$(cat "$CONFIG/boot/kernel-params") dictyonos.rollback=1" nix run
 ```
 
-只有当路径确实存在于 `/nix/store` 下时，候选才会被采用；别的镜像留下的 profile 会被
-跳过、退回命令行，而不是把启动卡死。切换不是热切换：现在什么都不会重启，虚拟机会一直
-跑着它启动时的那一代，直到下次重启。
+只有位于 `/nix/store` 下、不含 `..`、并且 `boot/init` 存在且 `bin/activate` 可执行的路径
+才是可用候选；别的镜像留下的 profile 会被跳过，而不是把启动卡死。切换不是热切换：
+现在什么都不会重启，虚拟机会一直跑着它启动时的那一代，直到下次重启。
 
 自动回滚依赖状态盘 `/var/lib/dictyonos` 里的几个文件：`booted-generation` 记录启动
 已被确认的 configuration，`boot-attempts` 统计被选中的候选 generation 已经启动了几次
-却仍未获确认，`boot-candidate` 是本次启动 stage1 选中的路径。stage1 的候选在 `nextboot`
-可用时就是 `nextboot`，否则是命令行上的 `configuration=`。`boot-confirm` 这个 oneshot
-排在 `state-sync`、`lix-daemon` 和 `ssh` 之后，配置里有 Lix 时会跑一遍 `1 + 1` 求值；
-这些服务起来后，它把选中的候选写进 `booted-generation`，并把 `boot-attempts` 归零。
-候选等于 `booted-generation` 说明它已经确认过，不会计入次数。否则这个候选只给一次
-机会：stage1 在交接前先把 `boot-attempts=1` 落盘。如果那次启动始终到不了
-`boot-confirm`，下一次启动会看到候选仍未确认、而计数已经是 1，于是退回 `prevboot`，
-打印 `boot-attempts: rolling back to prevboot`，并把 `nextboot` 改指向 `prevboot`，
-不再重试坏掉的那一代。也就是说，自动回滚发生在一次未确认尝试之后的紧接着那次启动，
-而不是失败两次之后。全新的状态盘没有 `prevboot`；如果它的第一次启动没被确认，就没有
-可退的目标，stage1 会继续重试当前候选并记录这一点。
+却仍未获确认，`boot-attempts-for` 记录这个计数属于哪个候选，`boot-candidate` 是本次
+启动 stage1 选中的路径。stage1 的候选在 `nextboot` 可用时就是 `nextboot`，否则是命令行上的
+`configuration=`。已确认的候选（等于 `booted-generation`）永远不会被计数，并会清掉残留的
+计数。若候选与 `boot-attempts-for` 不同且计数非 0，stage1 会先重置计数再解释它。否则这个
+候选只给一次机会：stage1 在交接前把 `boot-attempts=1` 和
+`boot-attempts-for=<candidate>` 原子落盘。如果那次启动始终到不了 `boot-confirm`，下一次
+启动会看到候选仍未确认、而计数已经是 1，打印
+`boot-attempts: rolling back to prevboot`，并退回 `prevboot`；如果 `prevboot` 缺失或
+不可用，再依次尝试已确认的 `booted-generation` 和内核命令行上的 `configuration=`（镜像
+模式下就是镜像自带的那份）。在清掉 `boot-attempts` 之前，它先把 `nextboot` 原子改写到
+回退目标，所以中途断电不会留下「坏的那个仍被选中、计数却是 0」的状态；如果这次改写失败，
+计数会保留，下次启动继续重试回滚。如果不存在与候选不同的可用回退目标（例如全新状态盘的
+候选本来就是镜像自带 configuration），stage1 会继续重试当前候选并记录这一点。也就是说，
+自动回滚发生在一次未确认尝试之后的紧接着那次启动，而不是失败两次之后。
 
-`dictyonos.rollback=1` 仍然可用，而且优先级更高：它不参考 boot guard，直接启动
-`prevboot`，随后确认 oneshot 会把 `prevboot` 记为已启动的 generation。stage1 会把
-选中路径写进 `boot-candidate`，并在 `switch_root` 前导出 `init` 和 `configuration`，
-所以 s6-linux-init 导出到 `/run/boot` 的环境会让 `rc.init` 激活选中的配置，而不是
-内核命令行里写死的那份。
+`boot-confirm` 这个 oneshot 排在 `state-sync`、`lix-daemon` 和 `ssh` 之后。它读取
+`boot-candidate`（缺失时退回读取 `/run/current-system`），校验它是 `/nix/store` 下的路径、
+不含 `..`、有 `boot/init`、`bin/activate` 可执行，并且 `/run/current-system` 已存在；然后
+只有等依赖真正就绪才确认：`state-sync` 处于 up；有 Lix 时最多等 30 秒让 `lix-daemon`
+进入 up、socket 存在并能应答 `nix store ping --store daemon`（5 秒超时），再在 10 秒超时
+下跑 `nix eval --expr '1 + 1'` 并要求输出 `2`；有 ssh 时 `sshRun` 在主机密钥准备和等待
+IPv4 之后原子写出 `/run/dropbear.ready`，`boot-confirm` 最多等 120 秒拿到该标记、`ssh`
+服务为 up、进程名为 `dropbear`，以及一次以 `SSH-2.0-` 开头的回环 TCP 握手。整个 oneshot
+的 `timeout-up` 预算是 180 秒（30 + 10 + 120）。这些都通过后，它把候选写进
+`booted-generation`、把 `boot-attempts` 归零、删除 `boot-attempts-for`，并提交 `/var`。
+
+`dictyonos.rollback=1` 仍然可用，而且优先级更高：它不参考 boot guard，依次尝试
+`prevboot`、已确认的 `booted-generation`、`nextboot`，最后是命令行上的 `configuration=`；
+随后确认 oneshot 会把实际选中的那一代记为已启动的 generation。stage1 会把选中路径写进
+`boot-candidate`，并在 `switch_root` 前导出 `init` 和 `configuration`，所以
+s6-linux-init 导出到 `/run/boot` 的环境会让 `rc.init` 激活选中的配置，而不是内核命令行里
+写死的那份。
 
 ### 不用 flakes
 
@@ -326,15 +357,18 @@ flake 才是被支持的入口。
 
 * **所有依赖都提前 vendor 好。** Asterinas 用 `-Zbuild-std` 构建，所以有三个 lock 文件
   要管：Asterinas 树里的 `Cargo.lock`、`osdk/Cargo.lock`，以及 rust-src 自带的
-  `library/Cargo.lock`。`scripts/merge-cargo-locks.py` 把它们合成一个 lock 文件，
-  `rustPlatform.fetchCargoVendor` 再把它变成固定输出 derivation（`vendor.nix`），离线用的
-  `.cargo/config.toml` 也一并生成。
-* **Asterinas 自己的 git 依赖改成了 path 依赖。** `scripts/vendor-git-deps.py` 把指向
-  `asterinas` 组织下 crate 的 `git = ...` 条目改写为 vendor 树里的 `path = ...`：cargo 在
-  没有 lock 文件时拒绝解析被替换过的 git source，而 `cargo-osdk` 每次构建都会重新生成它的
-  基础 crate（全新的 workspace，没有 lock）。也正是这些 crate 带来了一句 `sed`：cargo 只对
-  非 path 依赖传 `--cap-lints=allow`，所以 `smoltcp` 里那句
-  `#![deny(missing_docs)]` 只能手工放宽。
+  `library/Cargo.lock`。`scripts/merge-cargo-locks.py` 把它们的 `[[package]]` 块合成一个
+  lock 文件，并按 `(name, version, source)` 去重（前序里没有 `source` 的 workspace 本地条目
+  不会覆盖后面同名同版本的外部 crate）；`rustPlatform.fetchCargoVendor` 再把它变成固定输出
+  derivation（`vendor.nix`），离线用的 `.cargo/config.toml` 也一并生成。
+* **git 依赖改成了 path 依赖。** `scripts/vendor-git-deps.py` 把 `Cargo.toml` 里任何
+  `git = ...` 且 crate 存在于 vendor 树（`source-git-*` 目录）的依赖改写为 `path = ...`：
+  重命名的依赖按 `package = "..."` 的名字匹配，也能处理跨多行、`rev`/`tag`/`branch` 出现在
+  任意位置（包括最后一项）的写法，并把该钉点剥掉。cargo 在没有 lock 文件时拒绝解析被替换
+  过的 git source，而 `cargo-osdk` 每次构建都会重新生成它的基础 crate（全新的 workspace，
+  没有 lock）。也正是这些 vendor 进来的 crate，让 `kernel.nix` 需要复制它们并放宽其中的
+  `#![deny(missing_docs)]`（例如 `smoltcp`）：cargo 只对非 path 依赖传
+  `--cap-lints=allow`。
 * **构建跑在 Asterinas 自己的包集里**，并且应用了它的 overlay：配套的 Rust nightly、以及
   内核要嵌入的预编译 Linux vDSO（`VDSO_LIBRARY_DIR`）都从那里来。构建时打开了
   `OSDK_LOCAL_DEV=1`，这样 `cargo-osdk` 在同一棵树里构建并使用，吐出的路径对这个构建
@@ -382,8 +416,12 @@ Linux version 5.13.0 (dictyonos@builder) (rustc ...) #1 SMP ...
   `/etc/resolv.conf`（指向 tmpfs 上的 `/run` 的符号链接，因为 `/etc` 本身只读）里写入
   QEMU 用户态网络用的解析器地址。
 * **`ssh` 只认公钥。** 启动脚本生成一次性的密钥对，把公钥那一半放进内核命令行，服务把它
-  写进状态盘上的 `/root/.ssh/authorized_keys`。dropbear 带 `-s` 运行，所以密码登录从结构上
-  就是关的；它绑定自己发现的接口地址（坑 8），而不是通配地址。
+  写进状态盘上的 `/root/.ssh/authorized_keys`（镜像模式则由启动脚本在开机前写入）。两个
+  写入方（启动器的镜像模式预置和 `sshRun`）都只保留一条带 `dictyonos-managed` 注释标签的
+  受管行（旧的 `dictyonos` 标签行也会被替换），保留用户自己装的密钥，并把
+  `authorized_keys` 权限保持为 0600。dropbear
+  带 `-s` 运行，所以密码登录从结构上就是关的；它最多等 60 秒拿到可路由的网卡地址，绑定
+  该地址和 `127.0.0.1:22`，只有始终拿不到地址时才退回到仅回环（坑 8）。
 * **profile 是同一份组合代码派生出来的，不是复制出来的。** `default.nix` 接受
   `profile = "minimal" | "rootfs" | "dev"`。`minimal` 去掉 ssh、DHCP、Lix 和 iproute2；
   由于 sixos 生成的 `activate`/`nextboot` 硬编码引用 `${pkgs.nix}`，`default.nix` 把
@@ -436,8 +474,9 @@ Linux version 5.13.0 (dictyonos@builder) (rustc ...) #1 SMP ...
    回答 `EADDRNOTAVAIL`，`0.0.0.0` 和 `::` 都在此列，所以常见的
    `listen(0.0.0.0:22)` 根本不可能工作。光给 dropbear 一个 `-p 22` 更糟：它从 getaddrinfo
    拿到 IPv6 通配地址，在 `IPV6_V6ONLY` 和 `bind(::)` 上失败，然后以「No listening ports
-   available」退出，根本不试 IPv4。所以 `ssh` 服务会等网卡拿到可路由地址，再绑定那个
-   地址。
+   available」退出，根本不试 IPv4。所以 `ssh` 服务最多等 60 秒让网卡拿到可路由的 IPv4
+   地址，绑定该地址再加上 `127.0.0.1:22`（Asterinas 不会把发往非回环本地地址的连接发夹回
+   本机），始终拿不到就退回到仅监听回环。
 9. **dropbear 通过 `/etc/shells` 校验登录 shell。** 文件不存在时 glibc 的 `getusershell(3)`
    回退到 `/bin/sh,/bin/csh`，而 sixos 生成的 `passwd` 里 root 的 shell 是一个 store path，
    于是每次登录都被拒：「User 'root' has invalid shell, rejected」，尽管密钥已经被接受。
@@ -540,8 +579,10 @@ AUTO=1 GUARD=1 nix run .#boot-image
 `nextboot` 切到它。第二次启动必须选中坏掉的那一代，把尝试次数记为 1
 （`boot-attempts: booting unconfirmed ... (attempt 1)`），在 s6 之前失败，并且绝不
 运行 `boot-confirm`；失败出现在转录里之后，宿主机主动停掉这台机器。第三次启动
-必须看到 `boot-attempts=1`，打印 `boot-attempts: rolling back to prevboot`，把
-`nextboot` 改回好的一代，确认这一代，通过 ssh，并打印 `BOOT-GUARD-OK`。转录文件
+必须看到 `boot-attempts=1` 且 `boot-attempts-for` 指向坏掉的那一代，打印
+`boot-attempts: rolling back to prevboot`，先把 `nextboot` 改回好的一代再清掉计数，
+确认这一代，通过 ssh，并打印 `BOOT-GUARD-OK`；结束时状态盘上必须是 `boot-attempts=0`，
+且 `booted-generation` 和 `nextboot` 都指向好的一代。转录文件
 是 `./serial-guard-setup.log`、`./serial-guard-broken.log`、
 `./serial-guard-rollback.log` 和 `./serial.host.log`。这些名字是确定的默认值：
 设置了 `SERIAL_LOG` 时分别是 `${SERIAL_LOG%.log}-guard-setup.log`、
@@ -556,10 +597,11 @@ AUTO=1 GUARD=1 nix run .#boot-image
 用自己的状态盘把这两次启动都从镜像重跑一遍，在 `guard-direct/` 和 `guard-image/` 跑
 `GUARD=1` 回归测试，并且无论成败都上传所有模式的转录。
 
-发版还多一道：`./scripts/smoke-bundle.sh` 把要附在 release 上的压缩包解开、直接启动
-包里的那份产物，等 ssh 通了在客机里跑一条命令，再要求机器自己关机；
-[.github/workflows/release.yml](.github/workflows/release.yml) 在发布之前跑它，起不来的
-bundle 不会挂到 tag 上。
+发版还多一道：`./scripts/smoke-bundle.sh` 既接受 qemu 压缩包（解开后用包里的 `start.sh`
+启动），也接受 zstd 压缩的自启动镜像（解压后以镜像模式交给 `run-vm.sh`）；两种都等 ssh
+通了在客机里跑一条命令（`uname`、PID 1 和一个标记），再要求机器通过启动器自己关机。
+[.github/workflows/release.yml](.github/workflows/release.yml) 在发布之前对两种可启动
+产物都跑它，起不来的 bundle 或镜像不会挂到 tag 上。
 
 发布产物可以按 [docs/VERIFY-RELEASE.md](docs/VERIFY-RELEASE.md) 校验：
 `sha256sum -c SHA256SUMS`，再用 `SHA256SUMS.sigstore.json` 检查 `SHA256SUMS` 的
@@ -582,11 +624,12 @@ keyless cosign 签名，并把 `BUILD-INFO` 里的 store path 与源码 revision
   密钥，所以启动脚本在开机前重写 `/dev/vdb` 上的 `/root/.ssh/authorized_keys`。只用直接
   启动用过的状态盘上没有这个文件。
 * **会修复的 `e2fsck` 会弄坏状态盘**（坑 14）。验收只跑 `e2fsck -fn`。
-* **自动回滚需要一个已确认的前一代。** boot guard 以状态盘为准：全新的状态盘没有
-  `prevboot`，所以第一次启动没被确认时会继续重试而不会回落。已经跑到 `boot-confirm`
-  的 generation 会被记为已启动，所以正常 runlevel 确认之后的失败（比如某个 longrun
-  后来挂掉）不会被发现。仍然可以用 `dictyonos.rollback=1` 在直接模式下手动选择
-  `prevboot`；镜像模式下对应 Limine 的 `dictyonos (prevboot, rollback)` 项
+* **自动回滚需要一个可用的回退目标。** boot guard 以状态盘为准：全新的状态盘没有
+  `prevboot`，也没有已确认的 `booted-generation`，所以第一次启动如果候选本来就是镜像
+  自带的 configuration，就没有别的目标可退，stage1 会继续重试而不是回落。已经跑到
+  `boot-confirm` 的 generation 会被记为已启动，所以正常 runlevel 确认之后的失败（比如
+  某个 longrun 后来挂掉）不会被发现。仍然可以用 `dictyonos.rollback=1` 在直接模式下手动
+  选择 `prevboot`；镜像模式下对应 Limine 的 `dictyonos (prevboot, rollback)` 项
   （`ROLLBACK=1` 会在 AUTO 模式下替你发按键）。
 
 ## 许可与上游致谢

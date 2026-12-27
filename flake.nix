@@ -49,6 +49,16 @@
       url = "github:NixOS/nixpkgs/nixos-26.05";
       flake = false;
     };
+
+    # tvl's yants type system, which sixos imports. sixos' own default fetches
+    # it from code.tvl.fyi (now a Cloudflare 403), and there is no standalone
+    # tvl-fyi/yants flake: the pinned file lives inside tvl-fyi/depot at
+    # nix/yants/default.nix at this revision (its sha256 matches the fallback
+    # fetchurl hash in default.nix). flake = false: only the tree is needed.
+    yants = {
+      url = "github:tvl-fyi/depot/aa122cbae78ce97d60c0c98ba14df753d97e40b1";
+      flake = false;
+    };
   };
 
   outputs =
@@ -59,6 +69,7 @@
       infuse,
       nixpkgs-sixos,
       nixpkgs-lix,
+      yants,
     }:
     let
       system = "x86_64-linux";
@@ -95,6 +106,8 @@
         inherit lixPkgs;
         sixos-src = sixos;
         infuse-src = infuse;
+        # Locked yants source file from the tvl-fyi/depot input above.
+        yants-src = yants + "/nix/yants/default.nix";
         inherit profile;
         # kernelElf is deliberately NOT passed: embedding the kernel in the
         # system image would make <configuration>/boot/kernel a reference to the

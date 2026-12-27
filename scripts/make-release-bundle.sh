@@ -24,8 +24,8 @@ set -euo pipefail
 
 name=${1:?usage: make-release-bundle.sh <bundle-name>}
 case "$name" in
-  */* | . | .. | "")
-    echo "error: invalid bundle name '$name' (must be a single filename)" >&2
+  -* | */* | . | .. | "")
+    echo "error: invalid bundle name '$name' (must be one filename without '/', and must not start with '-')" >&2
     exit 2
     ;;
 esac
@@ -156,7 +156,7 @@ chmod 0755 "$bundle/start.sh"
 
 tar -C dist --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" \
   --owner=0 --group=0 --numeric-owner \
-  -I 'zstd -19 -T0' -cf "dist/$name-qemu.tar.zst" "$name"
+  -I 'zstd -19 -T0' -cf "dist/$name-qemu.tar.zst" -- "$name"
 # The bare ELF is attached next to the archive as well: it is the one file
 # someone may want on its own, and rm -f keeps a read-only copy from an
 # earlier run from turning install into EACCES.
@@ -168,9 +168,9 @@ install -m 0644 "$kernel/asterinas-osdk-bin.elf" dist/asterinas-osdk-bin.elf
 (
   cd dist
   if [ -f "$name-bootable.img.zst" ]; then
-    sha256sum "$name-qemu.tar.zst" "$name-bootable.img.zst" asterinas-osdk-bin.elf BUILD-INFO > SHA256SUMS
+    sha256sum -- "$name-qemu.tar.zst" "$name-bootable.img.zst" asterinas-osdk-bin.elf BUILD-INFO > SHA256SUMS
   else
-    sha256sum "$name-qemu.tar.zst" asterinas-osdk-bin.elf BUILD-INFO > SHA256SUMS
+    sha256sum -- "$name-qemu.tar.zst" asterinas-osdk-bin.elf BUILD-INFO > SHA256SUMS
   fi
 )
 

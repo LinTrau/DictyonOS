@@ -172,29 +172,41 @@ fi
 # --- which configuration to boot --------------------------------------------
 # Now that the overlay is on, everything the store contains is visible, including
 # a generation that lives in the writable upper layer rather than in the image.
-# The order is prevboot (only when the kernel command line asks for
-# dictyonos.rollback=1), then nextboot, then the configuration= the launcher
-# passed. A candidate is used only if it is really present under the mounted
-# store, so a stale symlink -- /nix/store rebuilt, the path garbage-collected, a
-# state disk from a different image -- falls through to the next one instead of
-# bricking the boot.
+# On a normal boot the order is nextboot, then the configuration= the launcher
+# passed. With dictyonos.rollback=1 the order is prevboot, then
+# booted-generation, then nextboot, and finally the configuration=. A candidate
+# is used only if it is really present under the mounted store, so a stale
+# symlink -- /nix/store rebuilt, the path garbage-collected, a state disk from
+# a different image -- falls through to the next one instead of bricking the
+# boot.
 #
 # Automatic boot guard: the state disk (/var/lib/dictyonos) remembers
 #
 #   booted-generation  the configuration a user-space stage last confirmed as
 #                      having booted successfully (the boot-confirm oneshot in
 #                      default.nix)
-#   boot-attempts      how many consecutive boots of an *unconfirmed* nextboot
+#   boot-attempts      how many consecutive boots of an *unconfirmed* candidate
 #                      have been started without a confirmation
+#   boot-attempts-for  the candidate path boot-attempts is bound to
 #
 # A confirmed generation (candidate == booted-generation) boots normally and is
 # never counted. An unconfirmed candidate gets one try; if it fails to reach the
 # confirmation oneshot, boot-attempts is still 1 on the next boot and stage1
-# falls back to prevboot automatically, logging the decision on the serial
-# console. The fallback also points nextboot at prevboot so the broken
-# generation is not retried on every other boot. A manual
-# dictyonos.rollback=1 keeps its old unconditional "prevboot first" meaning and
-# does not touch the counters.
+# falls back automatically -- prevboot, then confirmed booted-generation, then
+# the configuration= on the kernel command line -- logging the decision on the
+# serial console. The selected fallback is written to nextboot FIRST, and only
+# when that atomic symlink rewrite succeeds is boot-attempts cleared and
+# boot-attempts-for removed. A power loss in between therefore leaves nextboot
+# already naming the fallback (with the stale count forcing the rollback branch
+# again), never the broken candidate with attempts 0. If the nextboot rewrite
+# fails, the count is kept so the broken candidate is still routed through
+# rollback instead of being retried on every other boot.
+#
+# The count is bound to its candidate: when the candidate selected for this
+# boot differs from boot-attempts-for (for example dictyonos-switch selected a
+# new generation), a non-zero count is reset to 0 before it is interpreted. A
+# manual dictyonos.rollback=1 keeps its unconditional order and does not touch
+# the counters.
 ROLLBACK=""
 for x in $CMDLINE; do
     case "$x" in
@@ -217,9 +229,12 @@ FOUND=""
 FROM=""
 usable() {
     # usable <path>: true when it is a sixos configuration under the mounted
-    # /nix/store (no '..' traversal) with both boot/init and bin/activate.
-    # boot/init and bin/activate are symlinks into /nix/store whose absolute
-    # targets only resolve after switch_root, so test -L as well as -e.
+    # /nix/store (no '..' traversal) with boot/init and an executable
+    # bin/activate. boot/init is a symlink into /nix/store whose absolute target
+    # only resolves after switch_root, so test -L as well as -e for it.
+    # bin/activate is a regular executable script in a sixos configuration and
+    # is tested with -x, matching is_valid_cfg() in dictyonos-switch and the
+    # boot-confirm validation in default.nix.
     case "$1" in
         /nix/store/*) ;;
         *) return 1 ;;
@@ -229,8 +244,9 @@ usable() {
     esac
     [ -d "$NEWROOT$1" ] &&
         { [ -L "$NEWROOT$1/boot/init" ] || [ -e "$NEWROOT$1/boot/init" ]; } &&
-        { [ -L "$NEWROOT$1/bin/activate" ] || [ -e "$NEWROOT$1/bin/activate" ]; }
+        [ -x "$NEWROOT$1/bin/activate" ]
 }
+
 try() {
     # try <what named it> <path>; sets FOUND/FROM and returns 0 when it is usable.
     if usable "$2"; then
@@ -259,14 +275,17 @@ set_attempts() {
 save_nextboot() {
     # Record the automatic rollback in the profiles atomically (mv -Tf replaces
     # a symlink to a directory in a single rename(2) with no missing-link gap).
+    # Returns 0 only when nextboot now names $1, so callers can refuse to clear
+    # boot-attempts when the rewrite failed.
     $BB rm -f "$PROFILES/nextboot.new"
     if $BB ln -s "$1" "$PROFILES/nextboot.new" \
         && $BB mv -Tf "$PROFILES/nextboot.new" "$PROFILES/nextboot"; then
         msg "boot-attempts: nextboot now points at $1"
-    else
-        $BB rm -f "$PROFILES/nextboot.new"
-        msg "warning: could not record the automatic rollback in nextboot"
+        return 0
     fi
+    $BB rm -f "$PROFILES/nextboot.new"
+    msg "warning: could not record the automatic rollback in nextboot"
+    return 1
 }
 
 if [ -n "$ROLLBACK" ] && [ "$ROLLBACK" != 0 ]; then
@@ -309,19 +328,30 @@ else
         # The previous boot of this unconfirmed candidate never reached the
         # confirmation stage. Do not try it again: fall back to prevboot, or
         # failing that to booted-generation, or finally to the factory image
-        # configuration= on the kernel command line.
+        # configuration= on the kernel command line. nextboot is rewritten
+        # before the attempt count is cleared, so a crash in between cannot
+        # leave the broken candidate selected with attempts 0.
         msg "boot-attempts: rolling back to prevboot (previous boot of $CANDIDATE was not confirmed)"
         if [ -n "$PREVBOOT" ] && [ "$PREVBOOT" != "$CANDIDATE" ] && try "prevboot" "$PREVBOOT"; then
-            set_attempts 0 ""
-            save_nextboot "$PREVBOOT"
+            if save_nextboot "$PREVBOOT"; then
+                set_attempts 0 ""
+            else
+                msg "boot-attempts: keeping boot-attempts=$ATTEMPTS for $CANDIDATE; the rollback will be retried next boot"
+            fi
         elif [ -n "$BOOTED" ] && [ "$BOOTED" != "$CANDIDATE" ] && try "booted-generation" "$BOOTED"; then
             msg "boot-attempts: prevboot unusable; rolled back to confirmed booted-generation $BOOTED"
-            set_attempts 0 ""
-            save_nextboot "$BOOTED"
+            if save_nextboot "$BOOTED"; then
+                set_attempts 0 ""
+            else
+                msg "boot-attempts: keeping boot-attempts=$ATTEMPTS for $CANDIDATE; the rollback will be retried next boot"
+            fi
         elif [ -n "$CONFIGURATION" ] && [ "$CONFIGURATION" != "$CANDIDATE" ] && try "the kernel command line" "$CONFIGURATION"; then
             msg "boot-attempts: prevboot unusable; rolled back to image configuration $CONFIGURATION"
-            set_attempts 0 ""
-            save_nextboot "$CONFIGURATION"
+            if save_nextboot "$CONFIGURATION"; then
+                set_attempts 0 ""
+            else
+                msg "boot-attempts: keeping boot-attempts=$ATTEMPTS for $CANDIDATE; the rollback will be retried next boot"
+            fi
         else
             # No usable fallback distinct from the candidate: keep trying the
             # candidate so the error stays visible instead of leaving nothing to boot.

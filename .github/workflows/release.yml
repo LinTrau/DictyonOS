@@ -10,10 +10,12 @@
 # This job does not re-run the acceptance test.  A tag is cut from a commit
 # that main CI already accepted, and the acceptance takes twice as long as the
 # build.  The build is still a real build, so a release can never be cut from
-# a tree that does not evaluate and compile.  What it does run is the bundle's
-# own smoke test: the archive that is about to be attached is unpacked and
-# booted once, and a machine that cannot come up or cannot shut itself down
-# fails the release before anything is published.
+# a tree that does not evaluate and compile.  What it does run is the smoke
+# test of both artifacts that are about to be attached: the qemu archive is
+# unpacked and booted with its start.sh, and the bootable disk image is
+# decompressed and booted with run-vm.sh in image mode.  If either machine
+# cannot come up, answer ssh or shut itself down, the release fails before
+# anything is published.
 name: release
 
 on:
@@ -46,6 +48,22 @@ jobs:
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v16
+
+      # QEMU should use KVM when it can: without it the two smoke boots below
+      # still work, but in slow TCG emulation.  GitHub's linux runners expose
+      # /dev/kvm to root only on some images, hence the udev rule; if the
+      # device is absent run-vm.sh notices and emulates instead.
+      - name: Make /dev/kvm usable
+        run: |
+          if [ ! -e /dev/kvm ]; then
+            echo "no /dev/kvm on this runner; the VM will fall back to TCG"
+            exit 0
+          fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-dictyonos-kvm.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
 
       - name: Build the machine
         run: nix build .#kernel .#initramfs .#rootfs .#system .#bootImage
