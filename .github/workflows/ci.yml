@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@v16
 
       # Keeps a first-time or freshly bumped build from recompiling the kernel
       # and Lix on every run.
@@ -62,8 +62,8 @@ jobs:
       - name: Evaluate every flake output
         run: nix flake check --all-systems --no-build
 
-      - name: Build the kernel, the initramfs, the rootfs, the configuration and the bootable image
-        run: nix build .#kernel .#initramfs .#rootfs .#system .#bootImage
+      - name: Build the kernel, the initramfs, every rootfs profile, the configuration and the bootable image
+        run: nix build .#kernel .#initramfs .#rootfs .#rootfs-minimal .#rootfs-dev .#system .#bootImage
 
       # The kernel goes first and on its own: it is one self-contained path, so if
       # the cache or the token is wrong the job says so in seconds instead of
@@ -112,7 +112,7 @@ jobs:
             echo "::warning::the kernel did not reach the cache, so the rest is skipped; the acceptance below still runs"
             exit 0
           }
-          push cachix push dictyonos $(nix build .#initramfs .#rootfs .#system --no-link --print-out-paths) || true
+          push cachix push dictyonos $(nix build .#initramfs .#rootfs .#rootfs-minimal .#rootfs-dev .#system .#bootImage --no-link --print-out-paths) || true
           echo "::notice::pushed the build to https://dictyonos.cachix.org"
 
       # Boots twice against the same state disk: the first boot runs the

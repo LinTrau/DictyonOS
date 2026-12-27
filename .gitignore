@@ -24,6 +24,11 @@ dist/
 qemu-serial.log
 
 # ---- tooling ---------------------------------------------------------
+__pycache__/
+*.py[cod]
 .direnv/
 .envrc
 .pre-commit-config.yaml
+
+# local cross-agent work log (never committed)
+/WORKLOG.md

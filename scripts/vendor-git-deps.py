@@ -28,17 +28,23 @@ def vendored_crates(vendor_dir):
             continue
         source_dir = os.path.join(vendor_dir, entry)
         for crate in sorted(os.listdir(source_dir)):
-            # Directory names look like <name>-<version>; split on the last dash
-            # that precedes a digit.
-            match = re.match(r"^(.*?)-(\d[^-]*)$", crate)
+            # Directory names look like <name>-<semver> (including pre-release
+            # or build suffixes like foo-0.1.0-alpha.1).
+            match = re.match(
+                r"^(.*?)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$",
+                crate,
+            )
+            if not match:
+                match = re.match(r"^(.*?)-(\d[^-]*)$", crate)
             name = match.group(1) if match else crate
             crates.setdefault(name, os.path.join(source_dir, crate))
     return crates
 
 
 def dependency_blocks(text):
-    """Yield (start, end) spans of `name = { ... }` blocks."""
+    """Yield (dep_name, start, end) spans of `name = { ... }` blocks."""
     for match in re.finditer(r"(?m)^[ \t]*([A-Za-z0-9_-]+)[ \t]*=[ \t]*\{", text):
+        dep_name = match.group(1)
         start = match.end() - 1
         depth = 0
         i = start
@@ -58,7 +64,7 @@ def dependency_blocks(text):
             elif ch == "}":
                 depth -= 1
                 if depth == 0:
-                    yield start, i + 1
+                    yield dep_name, start, i + 1
                     break
             i += 1
 
@@ -68,14 +74,15 @@ def rewrite(text, crates, path_root=None):
     out = text
     rewritten = []
     # Walk backwards so earlier spans keep their offsets.
-    for start, end in reversed(spans):
+    for dep_name, start, end in reversed(spans):
         block = out[start:end]
         git = re.search(r'git[ \t]*=[ \t]*"([^"]*)"', block)
-        if not git or "asterinas" not in git.group(1):
+        if not git:
             continue
-        name = git.group(1).rstrip("/").rsplit("/", 1)[-1]
-        if name.endswith(".git"):
-            name = name[:-4]
+        repo_name = git.group(1).rstrip("/").rsplit("/", 1)[-1]
+        if repo_name.endswith(".git"):
+            repo_name = repo_name[:-4]
+        name = dep_name if dep_name in crates else repo_name
         if name not in crates:
             continue
         target = crates[name]
@@ -84,7 +91,9 @@ def rewrite(text, crates, path_root=None):
             # same directory name under that root.
             target = os.path.join(path_root, os.path.basename(target))
         block = re.sub(r'git[ \t]*=[ \t]*"[^"]*"', 'path = "%s"' % target, block)
+        # Strip rev/tag/branch whether it sits after or before git = "...".
         block = re.sub(r',[ \t]*(rev|tag|branch)[ \t]*=[ \t]*"[^"]*"', "", block)
+        block = re.sub(r'(rev|tag|branch)[ \t]*=[ \t]*"[^"]*"[ \t]*,[ \t]*', "", block)
         out = out[:start] + block + out[end:]
         rewritten.append(name)
     return out, sorted(rewritten)

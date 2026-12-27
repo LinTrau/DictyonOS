@@ -104,16 +104,22 @@ def main():
     if e_shstrndx >= len(sections):
         sys.exit("invalid section name string table index")
     shstr_off, shstr_size = sections[e_shstrndx][2], sections[e_shstrndx][3]
+    if shstr_off + shstr_size > len(data):
+        sys.exit("section name string table runs past end of file")
     shstr = data[shstr_off : shstr_off + shstr_size]
 
     target = None
     for sh_name, _sh_type, sh_offset, sh_size in sections:
+        if sh_name >= len(shstr):
+            sys.exit("section name offset outside string table")
         if cstring(shstr, sh_name) == ".multiboot2_header":
             target = (sh_offset, sh_size)
             break
     if target is None:
         sys.exit(".multiboot2_header section not found")
     header_off, header_size = target
+    if header_size < 16 or header_off + header_size > len(data):
+        sys.exit(".multiboot2_header section runs past end of file or is too small")
 
     magic, arch, header_length, checksum = struct.unpack_from(
         "<IIII", data, header_off
@@ -151,6 +157,8 @@ def main():
         MB2_HEADER_TAG_ENTRY_ADDRESS,
         MB2_HEADER_TAG_FRAMEBUFFER,
     }
+    if MB2_HEADER_TAG_END not in seen_tags:
+        sys.exit("multiboot2 header has no terminating end tag")
     unexpected = sorted({t for t in seen_tags if t not in allowed})
     if unexpected:
         sys.exit(

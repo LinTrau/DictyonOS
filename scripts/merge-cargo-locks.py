@@ -28,6 +28,11 @@ def key_of(block):
     return (name.group(1), version.group(1))
 
 
+def source_of(block):
+    src = re.search(r'^source = "(.*)"', block, re.M)
+    return src.group(1) if src else None
+
+
 def main():
     if len(sys.argv) < 3:
         sys.exit("usage: merge-cargo-locks.py OUT LOCK [LOCK...]")
@@ -39,15 +44,32 @@ def main():
         "version = 4",
         "",
     ]
-    seen, merged, dropped = set(), [], 0
+    # De-duplicate by (name, version, source), and never let a workspace-local
+    # entry without `source = ...` in an earlier lockfile shadow an external
+    # crates.io/git package of the same (name, version) in a later lockfile.
+    by_nv = {}
+    dropped = 0
     for path in locks:
         for block in blocks(path):
             key = key_of(block)
-            if key is None or key in seen:
+            if key is None:
                 dropped += 1
                 continue
-            seen.add(key)
-            merged.append(block)
+            src = source_of(block)
+            entries = by_nv.get(key)
+            if not entries:
+                by_nv[key] = [(src, block)]
+                continue
+            if len(entries) == 1 and entries[0][0] is None and src is not None:
+                by_nv[key] = [(src, block)]
+                dropped += 1
+                continue
+            if src is None or any(existing_src == src for existing_src, _ in entries):
+                dropped += 1
+                continue
+            entries.append((src, block))
+
+    merged = [blk for entries in by_nv.values() for _, blk in entries]
     merged.sort()
 
     with open(out, "w", encoding="utf-8") as fh:

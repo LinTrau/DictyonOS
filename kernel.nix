@@ -131,12 +131,10 @@ pkgs.stdenv.mkDerivation (finalAttrs: {
       name="$(basename "$crate")"
       cp -a --no-preserve=mode "$crate" "vendored/$name"
       chmod -R u+w "vendored/$name"
-      # "|| true" matters: grep exits 1 when a crate has no such lint, and
-      # stdenv runs the phase under errexit + pipefail, which would abort the
-      # whole build without a word.
-      for f in $(grep -rl 'deny(missing_docs)' "vendored/$name" || true); do
-        sed -i 's/deny(missing_docs)/allow(missing_docs)/g' "$f"
-      done
+      # Null-delimited grep + xargs avoids word-splitting on filenames and
+      # tolerates crates without the lint cleanly under errexit + pipefail.
+      { grep -rlZ 'deny(missing_docs)' "vendored/$name" || true; } \
+        | xargs -0 -r sed -i 's/deny(missing_docs)/allow(missing_docs)/g'
     done
     python3 ${./scripts/vendor-git-deps.py} source/Cargo.toml ${vendor} "$PWD/vendored"
 

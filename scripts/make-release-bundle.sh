@@ -23,6 +23,12 @@
 set -euo pipefail
 
 name=${1:?usage: make-release-bundle.sh <bundle-name>}
+case "$name" in
+  */* | . | .. | "")
+    echo "error: invalid bundle name '$name' (must be a single filename)" >&2
+    exit 2
+    ;;
+esac
 cd "$(dirname "$0")/.."
 
 kernel=$(nix build .#kernel --no-link --print-out-paths)
@@ -148,7 +154,9 @@ exec "$DIR/run-vm.sh" "$@"
 START_SH
 chmod 0755 "$bundle/start.sh"
 
-tar -C dist -I 'zstd -19 -T0' -cf "dist/$name-qemu.tar.zst" "$name"
+tar -C dist --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" \
+  --owner=0 --group=0 --numeric-owner \
+  -I 'zstd -19 -T0' -cf "dist/$name-qemu.tar.zst" "$name"
 # The bare ELF is attached next to the archive as well: it is the one file
 # someone may want on its own, and rm -f keeps a read-only copy from an
 # earlier run from turning install into EACCES.

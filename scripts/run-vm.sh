@@ -169,12 +169,25 @@ if [ "$NET" != "0" ]; then
   fi
   if [ -n "$BOOT_IMAGE" ]; then
     echo "==> seeding the ssh public key into $STATE:/root/.ssh/authorized_keys"
+    auth_tmp="$WORKDIR/authorized_keys.seed.$$"
+    existing_tmp="$WORKDIR/authorized_keys.prev.$$"
+    rm -f "$auth_tmp" "$existing_tmp"
+    LC_ALL=C debugfs -R "dump /root/.ssh/authorized_keys \"$existing_tmp\"" "$STATE" >/dev/null 2>&1 || true
+    {
+      if [ -s "$existing_tmp" ]; then
+        grep -v ' dictyonos$' "$existing_tmp" || true
+      fi
+      cat "$SSH_KEY.pub"
+    } > "$auth_tmp"
+    rm -f "$existing_tmp"
     debugfs -w -R "mkdir /root" "$STATE" >/dev/null 2>&1 || true
+    debugfs -w -R "sif /root mode 040700" "$STATE" >/dev/null 2>&1 || true
     debugfs -w -R "mkdir /root/.ssh" "$STATE" >/dev/null 2>&1 || true
     debugfs -w -R "rm /root/.ssh/authorized_keys" "$STATE" >/dev/null 2>&1 || true
-    debugfs -w -R "write $SSH_KEY.pub /root/.ssh/authorized_keys" "$STATE" >/dev/null
+    debugfs -w -R "write \"$auth_tmp\" /root/.ssh/authorized_keys" "$STATE" >/dev/null
     debugfs -w -R "sif /root/.ssh/authorized_keys mode 0100600" "$STATE" >/dev/null
     debugfs -w -R "sif /root/.ssh mode 040700" "$STATE" >/dev/null
+    rm -f "$auth_tmp"
   else
     read -r KEY_TYPE KEY_BLOB _ < "$SSH_KEY.pub"
     EXTRA_CMDLINE="dictyonos.ssh_key_type=$KEY_TYPE dictyonos.ssh_key=$KEY_BLOB"
@@ -209,9 +222,9 @@ else
   fi
 fi
 
-ACCEL=""
+ACCEL_ARGS=()
 if [ "${ENABLE_KVM:-1}" = "1" ] && [ -e /dev/kvm ]; then
-  ACCEL="-accel kvm"
+  ACCEL_ARGS=(-accel kvm)
   # A named CPU model only works under KVM when the host supports every feature
   # it implies; the host CPU is the safe default.
   CPU="${CPU:-host}"
@@ -221,12 +234,14 @@ else
   CPU="${CPU:-Icelake-Server,+x2apic,+vmx}"
 fi
 
+SSH_BIND="${SSH_BIND:-127.0.0.1}"
 NET_ARGS=()
 if [ "$NET" != "0" ]; then
   # QEMU user-mode networking: 10.0.2.0/24, gateway 10.0.2.2, DNS 10.0.2.3, and
-  # tcp/<SSH_PORT> on the host forwarded to port 22 in the guest.
+  # tcp/<SSH_BIND>:<SSH_PORT> on the host forwarded to port 22 in the guest.
+  # Bind 127.0.0.1 by default so the VM's root SSH is not exposed to the LAN.
   NET_ARGS=(
-    -netdev "user,id=net0,hostfwd=tcp::${SSH_PORT}-:22"
+    -netdev "user,id=net0,hostfwd=tcp:${SSH_BIND}:${SSH_PORT}-:22"
     -device "virtio-net-pci,netdev=net0,disable-legacy=on,disable-modern=off"
   )
 fi
@@ -247,7 +262,7 @@ QEMU_ARGS=(
   # CPUs, and QEMU sits there until TIMEOUT. With it, `poweroff -f` in the guest
   # makes QEMU exit on its own with status (0x10 << 1) | 1 = 33.
   -device isa-debug-exit,iobase=0xf4,iosize=0x04
-  $ACCEL
+  "${ACCEL_ARGS[@]}"
 )
 
 if [ -n "$BOOT_IMAGE" ]; then
@@ -355,10 +370,15 @@ verify_ssh() {
 #                               kernel writes the port and the process is gone
 #   the guest halts instead     no device, or a kernel without it; the CPUs spin
 #                               and only "Halting the machine" announces it
+VM_HALTED=0
 wait_for_halt() {
+  VM_HALTED=0
   local deadline=$((SECONDS + ${2:-${HALT_WAIT:-240}}))
   while [ "$SECONDS" -lt "$deadline" ]; do
-    grep -q "Halting the machine" "$1" 2>/dev/null && return 0
+    if grep -q "Halting the machine" "$1" 2>/dev/null; then
+      VM_HALTED=1
+      return 0
+    fi
     kill -0 "$VM_PID" 2>/dev/null || return 0
     sleep 1
   done
@@ -410,9 +430,13 @@ report_stop() {
     echo "==> $label: QEMU exited on its own without a poweroff request" >&2
     return 1 ;;
   *)
-    if [ "$VM_STATUS" -ge 128 ]; then
+    if [ "$VM_STATUS" -eq 143 ] && [ "${VM_HALTED:-0}" = "1" ]; then
       echo "==> $label: the guest halted; this script stopped the machine (signal $((VM_STATUS - 128)))"
       return 0
+    fi
+    if [ "$VM_STATUS" -ge 128 ]; then
+      echo "==> $label: QEMU died on signal $((VM_STATUS - 128)) (exit status $VM_STATUS)" >&2
+      return 1
     fi
     echo "==> $label: QEMU exited with status $VM_STATUS" >&2
     return 1 ;;
@@ -443,7 +467,7 @@ dump_state() {
     LC_ALL=C debugfs -R "ls -l /lib/dropbear" "$STATE" 2>/dev/null || true
   } | tee -a "$HOST_LOG"
   rm -f "$WORKDIR/hostkey.file.$label"
-  LC_ALL=C debugfs -R "dump /lib/dropbear/dropbear_ed25519_host_key $WORKDIR/hostkey.file.$label" \
+  LC_ALL=C debugfs -R "dump /lib/dropbear/dropbear_ed25519_host_key \"$WORKDIR/hostkey.file.$label\"" \
     "$STATE" >/dev/null 2>&1 || true
 }
 
@@ -548,7 +572,8 @@ auto() {
     fi
     sleep 1
   done
-  echo "==> step $AUTO_MARK got no answer from the guest; carrying on" >&2
+  echo "==> step $AUTO_MARK got no answer from the guest within ${STEP_WAIT:-90}s" >&2
+  printf 'DICTYONOS-STEP-TIMEOUT-%s\n' "$mark" >> "$HOST_LOG"
   return 0
 }
 
@@ -618,7 +643,7 @@ auto_boot2() {
   # The verdict is printed with its first word split off, so that this command
   # line -- which the tty echoes back -- does not itself contain the string the
   # host searches the transcript for.
-  auto "if [ \"\$(cat /var/persist-early 2>/dev/null)\" = early ] && [ \"\$(cat /var/persist-late 2>/dev/null)\" = late ] && [ -e \"\$(ls -d /nix/store/*-dictyonos-build-test 2>/dev/null)\" ]; then echo REBOOT-PERSISTENCE-\"OK\"; else echo REBOOT-PERSISTENCE-\"FAILED\"; fi"
+  auto "set -- /nix/store/*-dictyonos-build-test; if [ \"\$(cat /var/persist-early 2>/dev/null)\" = early ] && [ \"\$(cat /var/persist-late 2>/dev/null)\" = late ] && [ -e \"\$1\" ]; then echo REBOOT-PERSISTENCE-\"OK\"; else echo REBOOT-PERSISTENCE-\"FAILED\"; fi"
   auto "echo DICTYONOS-DONE"
   sleep 1
   echo "poweroff -f"
@@ -848,6 +873,18 @@ run_guard_regression() {
 # Run one boot: feed it the commands, verify ssh against it while it comes up,
 # then wait for the machine to go away and report how it went away.
 VM_PID=""
+cleanup_auto_vm() {
+  if [ -n "${VM_PID:-}" ] && kill -0 "$VM_PID" 2>/dev/null; then
+    kill -TERM "$VM_PID" 2>/dev/null || true
+    for _ in $(seq 1 15); do
+      kill -0 "$VM_PID" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -KILL "$VM_PID" 2>/dev/null || true
+    wait "$VM_PID" 2>/dev/null || true
+  fi
+}
+
 run_boot() {
   local feeder="$1" log="$2" keys="$3" label="$4" rc=0
   CURRENT_LOG="$log"
@@ -863,11 +900,13 @@ run_boot() {
     VM_STATUS=0
     wait "$VM_PID" || VM_STATUS=$?
   fi
+  VM_PID=""
   report_stop "$label" || rc=$?
   return "$rc"
 }
 
 if [ "${AUTO:-0}" = "1" ]; then
+  trap cleanup_auto_vm EXIT INT TERM
   : >"$HOST_LOG"
   FAIL=0
   CURRENT_LOG=""
@@ -910,6 +949,17 @@ if [ "${AUTO:-0}" = "1" ]; then
       echo "==> boot 1 failed: see the lines above" >&2
       FAIL=1
     fi
+    for req in "^activation-completed" "^targeted-sync-exit=0" "^add-file-exit=0" \
+               "^build-exit=0" "^switch-exit=0" "boot-confirm: confirmed"; do
+      if ! grep -aq "$req" "$LOG"; then
+        echo "==> boot 1 transcript is missing expected marker: $req" >&2
+        FAIL=1
+      fi
+    done
+    if grep -aq "^activation-FAILED" "$LOG"; then
+      echo "==> boot 1 reported activation-FAILED" >&2
+      FAIL=1
+    fi
     dump_state boot1
   fi
 
@@ -942,6 +992,10 @@ if [ "${AUTO:-0}" = "1" ]; then
     fi
   fi
 
+  if grep -q "DICTYONOS-STEP-TIMEOUT-" "$HOST_LOG" 2>/dev/null; then
+    echo "==> one or more scripted guest steps timed out without answering" >&2
+    FAIL=1
+  fi
   if [ "$FAIL" != "0" ]; then
     echo "==> acceptance FAILED" >&2
     exit 1

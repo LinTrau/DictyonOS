@@ -28,6 +28,10 @@
   sixos-src,
   infuse-src,
 
+  # Optional yants source file from flake.lock; falls back to the pinned
+  # fetchurl below when default.nix is evaluated without flakes.
+  yants-src ? null,
+
   # The Asterinas kernel payload (packages.<system>.kernel), i.e.
   # <kernel>/asterinas-osdk-bin.elf.
   #
@@ -113,9 +117,14 @@ let
     target=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        -p) profile="$2"; shift 2 ;;
-        --set) target="$2"; shift 2 ;;
-        --delete-generations) shift 2 ;;
+        -p|--profile)
+          [ "$#" -ge 2 ] || { echo "nix-env shim: $1 requires an argument" >&2; exit 2; }
+          profile="$2"; shift 2 ;;
+        --set)
+          [ "$#" -ge 2 ] || { echo "nix-env shim: $1 requires an argument" >&2; exit 2; }
+          target="$2"; shift 2 ;;
+        --delete-generations)
+          if [ "$#" -ge 2 ]; then shift 2; else shift; fi ;;
         *) shift ;;
       esac
     done
@@ -238,11 +247,27 @@ let
   udhcpcScript = pkgs.writeScript "dictyonos-udhcpc" ''
     #!${pkgs.busybox}/bin/sh
     case "$1" in
+      deconfig)
+        ${pkgs.busybox}/bin/ip addr flush dev "$interface" 2>/dev/null || true
+        ;;
       bound|renew)
+        ${pkgs.busybox}/bin/ip addr flush dev "$interface" 2>/dev/null || true
         ${pkgs.busybox}/bin/ip addr add "$ip/$mask" dev "$interface" 2>/dev/null || true
-        ${pkgs.busybox}/bin/ip route add default via "$router" dev "$interface" 2>/dev/null || true
-        if [ -n "$dns" ]; then
-          echo "nameserver $dns" > /etc/resolv.conf
+        if [ -n "''${router:-}" ]; then
+          ${pkgs.busybox}/bin/ip route del default dev "$interface" 2>/dev/null || true
+          for gw in $router; do
+            ${pkgs.busybox}/bin/ip route add default via "$gw" dev "$interface" 2>/dev/null && break
+          done
+        fi
+        if [ -n "''${dns:-}" ]; then
+          # /etc/resolv.conf is a symlink to /run/resolv.conf; write one
+          # nameserver line per server and replace /run/resolv.conf atomically.
+          tmp=/run/resolv.conf.tmp
+          : > "$tmp"
+          for ns in $dns; do
+            printf 'nameserver %s\n' "$ns" >> "$tmp"
+          done
+          ${pkgs.busybox}/bin/mv -Tf "$tmp" /run/resolv.conf
         fi
         ;;
     esac
@@ -250,7 +275,8 @@ let
   '';
 
   # Best-effort DHCP for the QEMU user-mode NIC. It must never block boot, so
-  # every step is guarded and the script always exits 0.
+  # every step is guarded, total wait stays well inside s6-rc's 60s timeout-up
+  # even with multiple NICs, and the script always exits 0.
   netScript = pkgs.writeScript "dictyonos-net-dhcp" ''
     #!${pkgs.busybox}/bin/sh
     set +e
@@ -258,14 +284,21 @@ let
     # /etc/resolv.conf points into /run and does not exist on a fresh boot. Seed
     # the QEMU user-mode resolver so name resolution works before (and even
     # without) a DHCP lease.
-    [ -s /etc/resolv.conf ] || echo "nameserver 10.0.2.3" > /etc/resolv.conf
+    [ -s /etc/resolv.conf ] || printf 'nameserver 10.0.2.3\n' > /run/resolv.conf
 
-    ifaces="$(ls /sys/class/net 2>/dev/null)"
-    for iface in $ifaces; do
+    start_ts="$(${pkgs.busybox}/bin/date +%s 2>/dev/null || echo 0)"
+    for path in /sys/class/net/*; do
+      [ -e "$path" ] || continue
+      iface="''${path##*/}"
       [ "$iface" = "lo" ] && continue
+      now_ts="$(${pkgs.busybox}/bin/date +%s 2>/dev/null || echo 0)"
+      elapsed=$((now_ts - start_ts))
+      [ "$elapsed" -ge 45 ] && { echo "net-dhcp: DHCP time budget reached; skipping remaining interfaces"; break; }
+      rem=$((45 - elapsed))
+      [ "$rem" -gt 20 ] && rem=20
       echo "net-dhcp: bringing up $iface"
       ${pkgs.busybox}/bin/ip link set "$iface" up
-      ${pkgs.busybox}/bin/timeout 25 ${pkgs.busybox}/bin/udhcpc \
+      ${pkgs.busybox}/bin/timeout "$rem" ${pkgs.busybox}/bin/udhcpc \
         -n -q -t 3 -T 3 -i "$iface" -s ${udhcpcScript} || true
     done
     echo "net-dhcp: done"
@@ -327,11 +360,35 @@ let
       exit 1
     fi
 
-    # Prove the writable store really works: the overlay's upper layer is part
-    # of what a generation has to bring up, and a failed evaluation here is a
-    # failed boot. Lix is absent from the minimal profile, so test for its
-    # binary instead of hard-coding a store path.
+    # Verify supervised longruns actually stayed up and opened their sockets:
+    # s6-rc considers a longrun without notification-fd "up" the moment s6-svc
+    # spawns ./run, so ordering alone does not prove readiness.
+    if [ "$(${pkgs.s6}/bin/s6-svstat -o up /run/service/state-sync 2>/dev/null || true)" != "true" ]; then
+      echo "boot-confirm: state-sync service is not up"
+      exit 1
+    fi
+
+    # Prove both the writable store AND the Lix daemon socket work when Lix is
+    # part of the profile (Lix is absent from the minimal profile).
     if [ -x /run/current-system/sw/bin/nix ]; then
+      if [ -d /run/service/lix-daemon ]; then
+        t=0
+        daemon_ok=0
+        while [ "$t" -lt 30 ]; do
+          if [ "$(${pkgs.s6}/bin/s6-svstat -o up /run/service/lix-daemon 2>/dev/null || true)" = "true" ] \
+             && [ -S /nix/var/nix/daemon-socket/socket ] \
+             && /run/current-system/sw/bin/nix store ping --store daemon >/dev/null 2>&1; then
+            daemon_ok=1
+            break
+          fi
+          sleep 1
+          t=$((t + 1))
+        done
+        if [ "$daemon_ok" != 1 ]; then
+          echo "boot-confirm: lix-daemon failed readiness probe within 30s"
+          exit 1
+        fi
+      fi
       out="$(/run/current-system/sw/bin/nix eval --expr '1 + 1' 2>&1)" || {
         echo "boot-confirm: nix eval failed: $out"
         exit 1
@@ -342,13 +399,42 @@ let
       fi
     fi
 
+    # When ssh is part of the profile, wait for dropbear to finish its address
+    # lookup, exec the dropbear binary, and answer a real TCP banner handshake
+    # over loopback (sshRun binds 127.0.0.1:22 alongside the NIC address because
+    # Asterinas does not hairpin connections sent to a non-loopback local IP).
+    if [ -d /run/service/ssh ]; then
+      t=0
+      ssh_ok=0
+      while [ "$t" -lt 65 ]; do
+        ssh_pid="$(${pkgs.s6}/bin/s6-svstat -o pid /run/service/ssh 2>/dev/null || true)"
+        ssh_comm="$(cat "/proc/$ssh_pid/comm" 2>/dev/null || true)"
+        # Pass -s 127.0.0.1: busybox nc calls bind(0.0.0.0:0) when -s is omitted,
+        # which Asterinas rejects with EADDRNOTAVAIL (gotcha 8).
+        if [ "$(${pkgs.s6}/bin/s6-svstat -o up /run/service/ssh 2>/dev/null || true)" = "true" ] \
+           && [ "$ssh_comm" = "dropbear" ] \
+           && ${pkgs.busybox}/bin/nc -n -s 127.0.0.1 -w 2 127.0.0.1 22 </dev/null 2>/dev/null \
+                | ${pkgs.busybox}/bin/grep -q '^SSH-2[.]0-'; then
+          ssh_ok=1
+          break
+        fi
+        sleep 1
+        t=$((t + 1))
+      done
+      if [ "$ssh_ok" != 1 ]; then
+        echo "boot-confirm: ssh (dropbear) failed TCP banner probe within 65s"
+        exit 1
+      fi
+    fi
+
     # Persist the confirmation on the state disk. The explicit syncfs is what
     # makes it survive a crash right after this point, instead of waiting for
     # the 30 s state-sync timer.
     printf '%s\n' "$gen" > "$STATE/booted-generation.tmp" || exit 1
-    mv -f "$STATE/booted-generation.tmp" "$STATE/booted-generation" || exit 1
+    mv -Tf "$STATE/booted-generation.tmp" "$STATE/booted-generation" || exit 1
     printf '0\n' > "$STATE/boot-attempts.tmp" || exit 1
-    mv -f "$STATE/boot-attempts.tmp" "$STATE/boot-attempts" || exit 1
+    mv -Tf "$STATE/boot-attempts.tmp" "$STATE/boot-attempts" || exit 1
+    rm -f "$STATE/boot-attempts-for" "$STATE/boot-attempts-for.tmp"
     sync -f /var 2>/dev/null || sync 2>/dev/null || true
     echo "boot-confirm: confirmed $gen; boot-attempts reset to 0"
   '';
@@ -378,7 +464,9 @@ let
 
     KEYDIR=/var/lib/dropbear
     AUTH=/root/.ssh/authorized_keys
-    mkdir -p "$KEYDIR" "$(dirname "$AUTH")"
+    AUTH_DIR="$(dirname "$AUTH")"
+    mkdir -p "$KEYDIR" "$AUTH_DIR"
+    chmod 0700 "$KEYDIR" "$AUTH_DIR"
 
     ktype=""
     kblob=""
@@ -390,10 +478,41 @@ let
     done
 
     if [ -n "$kblob" ]; then
-      echo "''${ktype:-ssh-ed25519} $kblob dictyonos" > "$AUTH"
+      ktype="''${ktype:-ssh-ed25519}"
+      case "$ktype" in
+        ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)
+          ;;
+        *)
+          echo "dropbear: ignoring unsupported dictyonos.ssh_key_type '$ktype'"
+          kblob=""
+          ;;
+      esac
+      case "$kblob" in
+        ""|*[!A-Za-z0-9+/=]*)
+          if [ -n "$kblob" ]; then
+            echo "dropbear: ignoring malformed base64 dictyonos.ssh_key blob"
+            kblob=""
+          fi
+          ;;
+      esac
+    fi
+
+    if [ -n "$kblob" ]; then
+      # Preserve any user-managed keys on the state disk while replacing only
+      # the launcher-managed 'dictyonos' entry atomically with mode 0600.
+      {
+        if [ -f "$AUTH" ]; then
+          ${pkgs.busybox}/bin/grep -v ' dictyonos$' "$AUTH" 2>/dev/null || true
+        fi
+        printf '%s %s dictyonos\n' "$ktype" "$kblob"
+      } > "$AUTH.tmp"
+      chmod 0600 "$AUTH.tmp"
+      ${pkgs.busybox}/bin/mv -Tf "$AUTH.tmp" "$AUTH"
       echo "dropbear: installed the authorized key from the kernel command line"
     elif [ ! -s "$AUTH" ]; then
       echo "dropbear: no authorized key; pass dictyonos.ssh_key=... or write $AUTH"
+    else
+      chmod 0600 "$AUTH" 2>/dev/null || true
     fi
 
     # Bind the interface's own address, not the wildcard.  Asterinas resolves
@@ -421,6 +540,9 @@ let
     fi
     echo "dropbear: listening on $addr:22"
     set -- -F -E -s -p "$addr:22"
+    if [ "$addr" != "127.0.0.1" ]; then
+      set -- "$@" -p 127.0.0.1:22
+    fi
 
     # A host key on the state disk survives reboots; without one, fall back to
     # ephemeral in-memory keys.
@@ -551,6 +673,9 @@ let
           payload = kernelPayload;
           params = [
             "root=/dev/vda"
+            # Asterinas' ROOT_MOUNT_READ_ONLY defaults to true (kernel/core/src/fs/rootfs.rs);
+            # "rw" keeps the initial initramfs root writable so stage1-init can create
+            # mountpoints, while stage1-init itself explicitly mounts /dev/vda(2) -o ro.
             "rw"
             "console=ttyS0"
             "loglevel=warn"
@@ -712,9 +837,12 @@ let
         };
       } // lib.optionalAttrs profileAttrs.hasSsh {
         # Remote access, so the serial console is not the only way in.
+        # Ordered after net-dhcp when present so the interface normally already
+        # has its IPv4 lease before dropbear looks up a local bind address.
         ssh = hostFinal.six.mkFunnel {
           run = sshRun;
-          passthru.after = [ hostFinal.targets.mounts."" ];
+          passthru.after = [ hostFinal.targets.mounts."" ]
+            ++ lib.optionals profileAttrs.hasNetDhcp [ hostFinal.targets.net-dhcp ];
           passthru.logger = rotatingLogger "ssh";
         };
       };
@@ -725,13 +853,17 @@ let
     nixpkgs-path = nixpkgs-src;
     inherit infuse;
     # sixos' default fetches yants from code.tvl.fyi, which now answers the
-    # fetch with a Cloudflare 403.  The same file is on the tvl-fyi/depot
-    # GitHub mirror; pin it to a commit and keep the exact content hash the
-    # upstream default expects.
-    yants = import (builtins.fetchurl {
-      url = "https://raw.githubusercontent.com/tvl-fyi/depot/aa122cbae78ce97d60c0c98ba14df753d97e40b1/nix/yants/default.nix";
-      sha256 = "026j3a02gnynv2r95sm9cx0avwhpgcamryyw9rijkmc278lxix8j";
-    });
+    # fetch with a Cloudflare 403.  flake.nix passes yants-src from flake.lock;
+    # keep the content-addressed fetchurl fallback for non-flake evaluation.
+    yants = import (
+      if yants-src != null then
+        yants-src
+      else
+        builtins.fetchurl {
+          url = "https://raw.githubusercontent.com/tvl-fyi/depot/aa122cbae78ce97d60c0c98ba14df753d97e40b1/nix/yants/default.nix";
+          sha256 = "026j3a02gnynv2r95sm9cx0avwhpgcamryyw9rijkmc278lxix8j";
+        }
+    );
     # The upstream yants types lag behind the host attribute set (they still
     # describe boot.rootfs as a string); the runtime shape is checked by sixos
     # itself, so skip the stale static check.

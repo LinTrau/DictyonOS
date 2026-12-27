@@ -3,6 +3,7 @@
 # Boot a release bundle and prove it is usable before anyone downloads it.
 #
 #   ./scripts/smoke-bundle.sh dist/dictyonos-v0.2.0-x86_64-qemu.tar.zst
+#   ./scripts/smoke-bundle.sh dist/dictyonos-v0.3.0-x86_64-bootable.img.zst
 #   ./scripts/smoke-bundle.sh dist/dictyonos-v0.2.0-x86_64
 #
 # The bundle is unpacked into a scratch directory and booted with the start.sh
@@ -19,9 +20,11 @@
 # timeout (coreutils), pkill (procps) and, for a .tar.zst, zstd.
 set -euo pipefail
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 bundle="${1:-}"
 if [ -z "$bundle" ]; then
-  echo "usage: smoke-bundle.sh <dist/dictyonos-*-x86_64 | dist/dictyonos-*-x86_64-qemu.tar.zst>" >&2
+  echo "usage: smoke-bundle.sh <dist/dictyonos-*-x86_64 | *-qemu.tar.zst | *-bootable.img[.zst]>" >&2
   exit 2
 fi
 if [ ! -e "$bundle" ]; then
@@ -47,8 +50,9 @@ cleanup() {
     kill -9 "$vm_pid" 2>/dev/null || true
   fi
   # QEMU runs under `timeout` in a subshell, so the launcher being gone is not
-  # proof the machine is: match the machine by the scratch rootfs path instead.
-  pkill -f "$work/bundle/rootfs.ext2" 2>/dev/null || true
+  # proof the machine is: match the machine by the scratch directory path.
+  pkill -F /dev/null 2>/dev/null || true
+  pkill -f -- "$work/bundle/" 2>/dev/null || true
   # SMOKE_ARTIFACTS keeps the transcripts around for a CI failure: a smoke test
   # that only says "it did not boot" is not much use from another machine.
   if [ -n "${SMOKE_ARTIFACTS:-}" ] && [ -d "$work" ]; then
@@ -63,38 +67,64 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+image_mode=0
+mkdir -p "$work/bundle"
 case "$bundle" in
+*.img.zst | *.raw.zst)
+  image_mode=1
+  zstd -d -q -c "$bundle" > "$work/bundle/bootable.img"
+  cp -a "$HERE/run-vm.sh" "$work/bundle/run-vm.sh"
+  chmod +x "$work/bundle/run-vm.sh"
+  ;;
+*.img | *.raw)
+  image_mode=1
+  cp --reflink=auto "$bundle" "$work/bundle/bootable.img"
+  cp -a "$HERE/run-vm.sh" "$work/bundle/run-vm.sh"
+  chmod +x "$work/bundle/run-vm.sh"
+  ;;
 *.tar.zst)
-  mkdir -p "$work/bundle"
   tar -C "$work/bundle" --strip-components=1 -I zstd -xf "$bundle"
   ;;
 *.tar.gz | *.tgz)
-  mkdir -p "$work/bundle"
   tar -C "$work/bundle" --strip-components=1 -xzf "$bundle"
   ;;
 *)
-  mkdir -p "$work/bundle"
   cp -a "$bundle"/. "$work/bundle"/
   ;;
 esac
 
 bundle_dir="$work/bundle"
-for f in start.sh asterinas-osdk-bin.elf initramfs.cpio.gz rootfs.ext2 kernel-params; do
-  if [ ! -s "$bundle_dir/$f" ]; then
-    echo "error: $bundle is missing $f" >&2
+if [ "$image_mode" = "1" ]; then
+  if [ ! -s "$bundle_dir/bootable.img" ]; then
+    echo "error: $bundle decompressed to an empty image" >&2
     exit 1
   fi
-done
+else
+  for f in start.sh asterinas-osdk-bin.elf initramfs.cpio.gz rootfs.ext2 kernel-params; do
+    if [ ! -s "$bundle_dir/$f" ]; then
+      echo "error: $bundle is missing $f" >&2
+      exit 1
+    fi
+  done
+fi
 echo "==> smoking $bundle"
 
 # Ninja the state disk and the console transcript into the scratch directory.
 # EPHEMERAL=1 keeps a leftover disk from an earlier run from deciding what
 # boots, which is what a first-time downloader would see anyway.
 console="$work/console.log"
-(
-  cd "$bundle_dir"
-  EPHEMERAL=1 NET=1 TIMEOUT="$boot_timeout" SSH_PORT="$port" ./start.sh
-) < /dev/null > "$console" 2>&1 &
+if [ "$image_mode" = "1" ]; then
+  (
+    cd "$bundle_dir"
+    EPHEMERAL=1 NET=1 TIMEOUT="$boot_timeout" SSH_PORT="$port" \
+      DICTYONOS_BOOT_IMAGE="$bundle_dir/bootable.img" ./run-vm.sh
+  ) < /dev/null > "$console" 2>&1 &
+else
+  (
+    cd "$bundle_dir"
+    EPHEMERAL=1 NET=1 TIMEOUT="$boot_timeout" SSH_PORT="$port" ./start.sh
+  ) < /dev/null > "$console" 2>&1 &
+fi
 vm_pid=$!
 
 fail() {

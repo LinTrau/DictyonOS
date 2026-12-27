@@ -45,15 +45,15 @@ jobs:
           fetch-depth: 0
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@v16
 
       - name: Build the machine
         run: nix build .#kernel .#initramfs .#rootfs .#system .#bootImage
 
-      # zstd comes out of nixpkgs, so the archive does not depend on what the
-      # runner image happens to ship.
+      # zstd comes out of the flake's locked nixpkgs-lix input, so the archive
+      # does not depend on the runner image or a floating nixpkgs registry.
       - name: Assemble the prebuilt bundle
-        run: nix shell nixpkgs#zstd --command ./scripts/make-release-bundle.sh "dictyonos-$GITHUB_REF_NAME-x86_64"
+        run: nix shell --inputs-from . nixpkgs-lix#zstd --command ./scripts/make-release-bundle.sh "dictyonos-$GITHUB_REF_NAME-x86_64"
 
       # The SHA256SUMS manifest is what a downloader verifies every other
       # asset against, so its own provenance is what gets signed.  cosign
@@ -63,7 +63,7 @@ jobs:
       # stored in the repository.
       - name: Sign SHA256SUMS (keyless)
         run: |
-          nix shell nixpkgs#cosign --command \
+          nix shell --inputs-from . nixpkgs-lix#cosign --command \
             cosign sign-blob --yes \
               --bundle dist/SHA256SUMS.sigstore.json \
               dist/SHA256SUMS
@@ -73,23 +73,28 @@ jobs:
       # fail for the downloader, and the smoke test below takes a while.
       - name: Verify the SHA256SUMS signature
         run: |
-          nix shell nixpkgs#cosign --command \
+          nix shell --inputs-from . nixpkgs-lix#cosign --command \
             cosign verify-blob \
               --bundle dist/SHA256SUMS.sigstore.json \
               --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               dist/SHA256SUMS
 
-      # Boot the archive itself, not the flake outputs: this is what catches a
-      # packaging step that dropped a file or paired the wrong kernel with the
-      # wrong rootfs, and it is the last chance to stop a broken download.
-      - name: Boot the bundle before publishing
+      # Boot both published bootable artifacts (the direct-boot archive and
+      # the Limine multiboot2 disk image), not the flake outputs: this catches
+      # any packaging step that dropped a file or broke the bootable image.
+      - name: Boot the bundle and the bootable image before publishing
         env:
           SMOKE_ARTIFACTS: smoke-artifacts
         run: |
-          nix shell nixpkgs#zstd nixpkgs#qemu nixpkgs#e2fsprogs nixpkgs#openssh \
-                    nixpkgs#coreutils nixpkgs#procps \
-            --command ./scripts/smoke-bundle.sh "dist/dictyonos-$GITHUB_REF_NAME-x86_64-qemu.tar.zst"
+          nix shell --inputs-from . nixpkgs-lix#zstd nixpkgs-lix#qemu \
+                    nixpkgs-lix#e2fsprogs nixpkgs-lix#openssh \
+                    nixpkgs-lix#coreutils nixpkgs-lix#procps \
+            --command bash -euo pipefail -c '
+              ./scripts/smoke-bundle.sh "dist/dictyonos-$GITHUB_REF_NAME-x86_64-qemu.tar.zst"
+              SMOKE_ARTIFACTS="${SMOKE_ARTIFACTS}-image" \
+                ./scripts/smoke-bundle.sh "dist/dictyonos-$GITHUB_REF_NAME-x86_64-bootable.img.zst"
+            '
 
       # A smoke test that only says "it did not boot" is not much use from
       # another machine, so the console and the serial transcript get uploaded
@@ -99,7 +104,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: smoke-artifacts
-          path: smoke-artifacts/
+          path: |
+            smoke-artifacts/
+            smoke-artifacts-image/
           if-no-files-found: ignore
 
       - name: Publish the release

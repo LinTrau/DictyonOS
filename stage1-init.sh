@@ -99,8 +99,13 @@ msg "mounted read-only system image from $ROOT on $NEWROOT"
 # Note that Asterinas never writes dirty pages back on its own, and that the
 # 'sync' mount option is silently dropped (PerMountFlags has no SYNCHRONOUS
 # bit), so durability is the state-sync service's job -- see default.nix.
-if [ -b /dev/vdb ] && $BB mount -t ext2 -o rw /dev/vdb "$NEWROOT/var"; then
-    msg "mounted writable state disk /dev/vdb on /var"
+if [ -b /dev/vdb ]; then
+    if $BB mount -t ext2 -o rw /dev/vdb "$NEWROOT/var"; then
+        msg "mounted writable state disk /dev/vdb on /var"
+    else
+        msg "WARNING: state disk /dev/vdb exists but failed to mount; falling back to ephemeral tmpfs on /var!"
+        $BB mount -t tmpfs -o mode=0755 tmpfs "$NEWROOT/var"
+    fi
 else
     msg "no state disk; /var will be a tmpfs and nothing will persist"
     $BB mount -t tmpfs -o mode=0755 tmpfs "$NEWROOT/var"
@@ -111,11 +116,13 @@ $BB mkdir -p "$NEWROOT/var/log" "$NEWROOT/var/root" "$NEWROOT/var/nix-var"
 # stays with the read-only image. The image's own profiles are hidden by this
 # bind, so remember what it says about itself first: on a state disk that has
 # never carried a generation, that is what nextboot is seeded with.
+# Test -L as well as -e: the symlink points to /nix/store/..., an absolute path
+# that only resolves after switch_root, so [ ! -e ] alone is true on every boot.
 IMAGE_NEXTBOOT="$($BB readlink "$NEWROOT/nix/var/nix/profiles/nextboot" 2>/dev/null || true)"
 $BB mount --bind "$NEWROOT/var/nix-var" "$NEWROOT/nix/var"
 PROFILES="$NEWROOT/nix/var/nix/profiles"
 $BB mkdir -p "$PROFILES"
-if [ -n "$IMAGE_NEXTBOOT" ] && [ ! -e "$PROFILES/nextboot" ]; then
+if [ -n "$IMAGE_NEXTBOOT" ] && [ ! -L "$PROFILES/nextboot" ] && [ ! -e "$PROFILES/nextboot" ]; then
     $BB ln -s "$IMAGE_NEXTBOOT" "$PROFILES/nextboot" \
         && msg "seeded nextboot from the system image: $IMAGE_NEXTBOOT"
 fi
@@ -199,6 +206,7 @@ STATE_DIR="$NEWROOT/var/lib/dictyonos"
 $BB mkdir -p "$STATE_DIR"
 BOOTED="$($BB cat "$STATE_DIR/booted-generation" 2>/dev/null || true)"
 ATTEMPTS="$($BB cat "$STATE_DIR/boot-attempts" 2>/dev/null || true)"
+ATTEMPTS_FOR="$($BB cat "$STATE_DIR/boot-attempts-for" 2>/dev/null || true)"
 case "$ATTEMPTS" in ''|*[!0-9]*) ATTEMPTS=0 ;; esac
 NEXTBOOT="$($BB readlink "$PROFILES/nextboot" 2>/dev/null || true)"
 PREVBOOT="$($BB readlink "$PROFILES/prevboot" 2>/dev/null || true)"
@@ -209,12 +217,19 @@ FOUND=""
 FROM=""
 usable() {
     # usable <path>: true when it is a sixos configuration under the mounted
-    # store. boot/init is normally a symlink into the same /nix/store, whose
-    # target is an absolute path. That path only resolves after switch_root, so
-    # test for the symlink itself rather than following it here.
-    [ -n "$1" ] || return 1
+    # /nix/store (no '..' traversal) with both boot/init and bin/activate.
+    # boot/init and bin/activate are symlinks into /nix/store whose absolute
+    # targets only resolve after switch_root, so test -L as well as -e.
+    case "$1" in
+        /nix/store/*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        */../*|*/..) return 1 ;;
+    esac
     [ -d "$NEWROOT$1" ] &&
-        { [ -L "$NEWROOT$1/boot/init" ] || [ -e "$NEWROOT$1/boot/init" ]; }
+        { [ -L "$NEWROOT$1/boot/init" ] || [ -e "$NEWROOT$1/boot/init" ]; } &&
+        { [ -L "$NEWROOT$1/bin/activate" ] || [ -e "$NEWROOT$1/bin/activate" ]; }
 }
 try() {
     # try <what named it> <path>; sets FOUND/FROM and returns 0 when it is usable.
@@ -229,29 +244,35 @@ try() {
     return 1
 }
 set_attempts() {
-    # Atomic replace, so a power loss cannot leave a half-written count behind.
+    # Atomic replace of both the attempt count and the candidate path it applies
+    # to, so a power loss cannot leave a half-written count and a new switch
+    # cannot inherit a stale count from an earlier failed candidate.
     printf '%s\n' "$1" > "$STATE_DIR/boot-attempts.tmp" \
-        && $BB mv -f "$STATE_DIR/boot-attempts.tmp" "$STATE_DIR/boot-attempts"
+        && $BB mv -Tf "$STATE_DIR/boot-attempts.tmp" "$STATE_DIR/boot-attempts"
+    if [ -n "${2:-}" ]; then
+        printf '%s\n' "$2" > "$STATE_DIR/boot-attempts-for.tmp" \
+            && $BB mv -Tf "$STATE_DIR/boot-attempts-for.tmp" "$STATE_DIR/boot-attempts-for"
+    else
+        $BB rm -f "$STATE_DIR/boot-attempts-for" "$STATE_DIR/boot-attempts-for.tmp"
+    fi
 }
 save_nextboot() {
-    # Record the automatic rollback in the profiles, so the next boot stays on
-    # the generation that worked instead of retrying the broken one forever.
+    # Record the automatic rollback in the profiles atomically (mv -Tf replaces
+    # a symlink to a directory in a single rename(2) with no missing-link gap).
     $BB rm -f "$PROFILES/nextboot.new"
-    if $BB ln -s "$1" "$PROFILES/nextboot.new"; then
-        $BB rm -f "$PROFILES/nextboot"
-        if $BB mv -f "$PROFILES/nextboot.new" "$PROFILES/nextboot"; then
-            msg "boot-attempts: nextboot now points at $1"
-        else
-            msg "warning: could not record the automatic rollback in nextboot"
-        fi
+    if $BB ln -s "$1" "$PROFILES/nextboot.new" \
+        && $BB mv -Tf "$PROFILES/nextboot.new" "$PROFILES/nextboot"; then
+        msg "boot-attempts: nextboot now points at $1"
     else
-        msg "warning: could not create a new nextboot symlink"
+        $BB rm -f "$PROFILES/nextboot.new"
+        msg "warning: could not record the automatic rollback in nextboot"
     fi
 }
 
 if [ -n "$ROLLBACK" ] && [ "$ROLLBACK" != 0 ]; then
     msg "dictyonos.rollback=$ROLLBACK: prevboot before nextboot"
     try "prevboot" "$PREVBOOT" || true
+    [ -n "$FOUND" ] || try "booted-generation" "$BOOTED" || true
     [ -n "$FOUND" ] || try "nextboot" "$NEXTBOOT" || true
 else
     # The candidate the launcher asked for: nextboot when it is usable,
@@ -266,14 +287,19 @@ else
         CANDIDATE_LABEL="the kernel command line"
     fi
 
+    if [ -n "$CANDIDATE" ] && [ -n "$ATTEMPTS_FOR" ] && [ "$ATTEMPTS_FOR" != "$CANDIDATE" ] && [ "$ATTEMPTS" != 0 ]; then
+        msg "boot-attempts: candidate changed from $ATTEMPTS_FOR to $CANDIDATE; resetting count from $ATTEMPTS to 0"
+        ATTEMPTS=0
+    fi
+
     if [ -z "$CANDIDATE" ]; then
         # Let the final try() print the diagnostics below.
         msg "no usable candidate: nextboot=${NEXTBOOT:-none} configuration=${CONFIGURATION:-none}"
     elif [ -n "$BOOTED" ] && [ "$CANDIDATE" = "$BOOTED" ]; then
         # A generation confirmed before: never counted and never rolled back.
         # Reset any leftover attempt count from an interrupted switch.
-        if [ "$ATTEMPTS" != 0 ]; then
-            set_attempts 0
+        if [ "$ATTEMPTS" != 0 ] || [ -n "$ATTEMPTS_FOR" ]; then
+            set_attempts 0 ""
             msg "boot-attempts: $CANDIDATE was confirmed before; reset boot-attempts to 0"
         else
             msg "boot-attempts: $CANDIDATE was confirmed before; booting it"
@@ -281,16 +307,26 @@ else
         try "$CANDIDATE_LABEL" "$CANDIDATE" || true
     elif [ "$ATTEMPTS" -ge 1 ]; then
         # The previous boot of this unconfirmed candidate never reached the
-        # confirmation stage. Do not try it again: fall back to prevboot.
+        # confirmation stage. Do not try it again: fall back to prevboot, or
+        # failing that to booted-generation, or finally to the factory image
+        # configuration= on the kernel command line.
         msg "boot-attempts: rolling back to prevboot (previous boot of $CANDIDATE was not confirmed)"
-        if try "prevboot" "$PREVBOOT"; then
-            set_attempts 0
+        if [ -n "$PREVBOOT" ] && [ "$PREVBOOT" != "$CANDIDATE" ] && try "prevboot" "$PREVBOOT"; then
+            set_attempts 0 ""
             save_nextboot "$PREVBOOT"
+        elif [ -n "$BOOTED" ] && [ "$BOOTED" != "$CANDIDATE" ] && try "booted-generation" "$BOOTED"; then
+            msg "boot-attempts: prevboot unusable; rolled back to confirmed booted-generation $BOOTED"
+            set_attempts 0 ""
+            save_nextboot "$BOOTED"
+        elif [ -n "$CONFIGURATION" ] && [ "$CONFIGURATION" != "$CANDIDATE" ] && try "the kernel command line" "$CONFIGURATION"; then
+            msg "boot-attempts: prevboot unusable; rolled back to image configuration $CONFIGURATION"
+            set_attempts 0 ""
+            save_nextboot "$CONFIGURATION"
         else
-            # No usable prevboot: keep trying the candidate so the error stays
-            # visible instead of leaving the machine with nothing to boot.
+            # No usable fallback distinct from the candidate: keep trying the
+            # candidate so the error stays visible instead of leaving nothing to boot.
             ATTEMPTS=$((ATTEMPTS + 1))
-            set_attempts "$ATTEMPTS"
+            set_attempts "$ATTEMPTS" "$CANDIDATE"
             msg "boot-attempts: no usable prevboot; retrying $CANDIDATE (attempt $ATTEMPTS)"
             try "$CANDIDATE_LABEL" "$CANDIDATE" || true
         fi
@@ -299,7 +335,7 @@ else
         # before handing off, so a boot that dies in user space still leaves it
         # behind for the next stage1 (the state disk is synced at the end).
         ATTEMPTS=$((ATTEMPTS + 1))
-        set_attempts "$ATTEMPTS"
+        set_attempts "$ATTEMPTS" "$CANDIDATE"
         msg "boot-attempts: booting unconfirmed $CANDIDATE (attempt $ATTEMPTS)"
         try "$CANDIDATE_LABEL" "$CANDIDATE" || true
     fi
@@ -317,8 +353,16 @@ msg "handing off to $FOUND/boot/init (from $FROM)"
 # Record which configuration this boot is trying, so the user-space
 # boot-confirm stage records the generation stage1 actually selected even when
 # that configuration's own bin/activate happens to link a different path.
-printf '%s\n' "$FOUND" > "$STATE_DIR/boot-candidate.tmp" \
-    && $BB mv -f "$STATE_DIR/boot-candidate.tmp" "$STATE_DIR/boot-candidate"
+# Clear any stale record on write failure so boot-confirm never confirms a
+# leftover path from an earlier boot.
+$BB rm -f "$STATE_DIR/boot-candidate.tmp"
+if printf '%s\n' "$FOUND" > "$STATE_DIR/boot-candidate.tmp" \
+    && $BB mv -Tf "$STATE_DIR/boot-candidate.tmp" "$STATE_DIR/boot-candidate"; then
+    :
+else
+    msg "warning: could not record boot-candidate ($FOUND); clearing stale record"
+    $BB rm -f "$STATE_DIR/boot-candidate" "$STATE_DIR/boot-candidate.tmp"
+fi
 
 # s6-linux-init dumps its environment into /run/boot, and sixos' rc.init reads
 # /run/boot/{init,configuration} to choose which configuration's bin/activate

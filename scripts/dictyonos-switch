@@ -19,53 +19,80 @@
 set -eu
 
 PROFILES=/nix/var/nix/profiles
+STATE=/var/lib/dictyonos
 
 if [ "$#" -ne 1 ]; then
     echo "usage: dictyonos-switch /nix/store/<configuration>" >&2
     exit 2
 fi
 
+is_valid_cfg() {
+    case "$1" in
+        /nix/store/*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        */../*|*/..) return 1 ;;
+    esac
+    [ -d "$1" ] \
+        && { [ -e "$1/boot/init" ] || [ -L "$1/boot/init" ]; } \
+        && { [ -e "$1/bin/activate" ] || [ -L "$1/bin/activate" ]; }
+}
+
 new="$1"
 # /run/current-system is a symlink to the running configuration, and the profile
 # machinery has to record a path that still means something on the next boot.
 new="$(readlink -f "$new")"
-if [ ! -d "$new" ] || { [ ! -e "$new/boot/init" ] && [ ! -L "$new/boot/init" ]; }; then
-    echo "dictyonos-switch: $new is not a sixos configuration (no boot/init)" >&2
+if ! is_valid_cfg "$new"; then
+    echo "dictyonos-switch: $new is not a valid sixos configuration under /nix/store (needs boot/init and bin/activate)" >&2
     exit 1
 fi
-case "$new" in
-/nix/store/*) ;;
-*)
-    echo "dictyonos-switch: $new is not in /nix/store, so it would not exist on the next boot" >&2
-    exit 1 ;;
-esac
 
 mkdir -p "$PROFILES"
 current="$(readlink "$PROFILES/nextboot" 2>/dev/null || true)"
+confirmed="$(cat "$STATE/booted-generation" 2>/dev/null || true)"
+running="$(readlink -f /run/current-system 2>/dev/null || true)"
 
-# These two names are symlinks to a configuration, i.e. to a directory, and a
-# plain "mv new name" would move the temporary link *inside* the old target
-# instead of replacing it. So: create the new link beside it, remove the old
-# name, then rename. The window in between is harmless -- nothing reads these
-# profiles except stage1-init, on the way up.
+# Atomic symlink update: mv -Tf replaces a symlink pointing to a directory in a
+# single rename(2) without moving the temporary link inside the old directory
+# and without leaving a window where nextboot/prevboot is absent.
 put() {
     rm -f "$PROFILES/$1.new"
     ln -s "$2" "$PROFILES/$1.new"
-    rm -f "$PROFILES/$1"
-    mv -f "$PROFILES/$1.new" "$PROFILES/$1"
+    mv -Tf "$PROFILES/$1.new" "$PROFILES/$1"
 }
 
-# Keep what was selected until now, so rollback has somewhere to go.
-if [ -n "$current" ] && [ "$current" != "$new" ]; then
-    put prevboot "$current"
+# prevboot must name a known-good generation rather than an unconfirmed staging
+# choice: if someone runs A -> B -> C before rebooting, B was never booted, so
+# rolling back C must return to confirmed A instead of untested B.
+fallback=""
+if is_valid_cfg "$confirmed"; then
+    fallback="$confirmed"
+elif is_valid_cfg "$running"; then
+    fallback="$running"
+elif is_valid_cfg "$current"; then
+    fallback="$current"
+fi
+
+if [ -n "$fallback" ] && [ "$fallback" != "$new" ]; then
+    put prevboot "$fallback"
 fi
 put nextboot "$new"
+
+# Reset any leftover boot-attempts count from an earlier failed candidate so
+# the newly selected generation gets its own clean attempt on the next boot.
+if mkdir -p "$STATE" 2>/dev/null; then
+    printf '0\n' > "$STATE/boot-attempts.tmp" \
+        && mv -Tf "$STATE/boot-attempts.tmp" "$STATE/boot-attempts"
+    rm -f "$STATE/boot-attempts-for" "$STATE/boot-attempts-for.tmp"
+fi
 
 # The profiles are on the state disk, and nothing else will commit them:
 # Asterinas never writes dirty pages back on its own (see README gotcha 11).
 sync -f /var 2>/dev/null || sync 2>/dev/null || true
 
 echo "next boot: $new"
-if [ -n "$current" ] && [ "$current" != "$new" ]; then
-    echo "go back : boot with dictyonos.rollback=1 ($current)"
+prev_now="$(readlink "$PROFILES/prevboot" 2>/dev/null || true)"
+if [ -n "$prev_now" ] && [ "$prev_now" != "$new" ]; then
+    echo "go back : boot with dictyonos.rollback=1 ($prev_now)"
 fi

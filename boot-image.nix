@@ -124,8 +124,15 @@ pkgs.stdenvNoCC.mkDerivation {
     EOF
 
     # 4. The FAT32 boot partition, built separately and then copied into place.
+    #    Verify the payload fits with headroom (and scale above 64 MiB if a
+    #    future kernel/initrd ever outgrows the default partition size).
+    boot_payload_bytes=$(du -sb "$work/root" | cut -f1)
+    boot_mib=$(( (boot_payload_bytes * 125 / 100 + 8 * 1048576 + 1048575) / 1048576 ))
+    if [ "$boot_mib" -lt 64 ]; then
+      boot_mib=64
+    fi
     boot_fat="$work/boot.fat"
-    truncate -s 64M "$boot_fat"
+    truncate -s "''${boot_mib}M" "$boot_fat"
     mkfs.fat -F 32 -n DICTYONOS -i 44494354 "$boot_fat"
     mcopy -i "$boot_fat" -s "$work/root"/* ::/
 
@@ -138,9 +145,9 @@ pkgs.stdenvNoCC.mkDerivation {
     fi
     root_sectors=$((root_bytes / 512))
     root_mib=$((root_bytes / 1048576))
-    boot_part_start=2048            # 1 MiB
-    boot_part_sectors=131072        # 64 MiB
-    root_part_start=$((boot_part_start + boot_part_sectors))  # 65 MiB
+    boot_part_start=2048                         # 1 MiB
+    boot_part_sectors=$((boot_mib * 2048))       # boot_mib MiB (default 64 MiB)
+    root_part_start=$((boot_part_start + boot_part_sectors))
     disk_bytes=$(((root_part_start + root_sectors) * 512))
 
     image="$out/dictyonos-bootable.img"
@@ -161,7 +168,7 @@ pkgs.stdenvNoCC.mkDerivation {
     # 7. Install Limine BIOS stage 1 (MBR) and stage 2 (pre-partition gap).
     limine bios-install "$image"
 
-    echo "boot-image: $image ($disk_bytes bytes; p1 FAT32 64 MiB, p2 ext2 $root_mib MiB; timeout ${toString limineTimeout}s, framebuffer ${framebuffer})"
+    echo "boot-image: $image ($disk_bytes bytes; p1 FAT32 $boot_mib MiB, p2 ext2 $root_mib MiB; timeout ${toString limineTimeout}s, framebuffer ${framebuffer})"
   '';
 
   passthru = {
